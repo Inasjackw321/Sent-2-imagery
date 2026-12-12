@@ -387,3 +387,48 @@ test('after a slow EUMETSAT it waits out the app\'s twenty-second pause before a
   assert.ok(retryWait([{ failed: true, why: 'EUMETSAT has no picture for that time' }]) < 5000);
   assert.ok(RETRY_ROUNDS >= 2);
 });
+
+import {
+  NO_PICTURE, frameStates, isBlank, stripSaid, substituteTime,
+} from '../frontend/js/arealoop.js';
+
+const sheet = (n, [r, g, b, a = 255]) => {
+  const d = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i += 1) d.set([r, g, b, a], i * 4);
+  return d;
+};
+
+test('a blank picture is nothing drawn, or one flat sheet of white or black', () => {
+  assert.ok(isBlank(sheet(1000, [255, 255, 255])));
+  assert.ok(isBlank(sheet(1000, [0, 0, 0])));
+  assert.ok(isBlank(sheet(1000, [10, 20, 30, 0])));
+  // Flat but a real colour: a calm sea at night. Kept.
+  assert.ok(!isBlank(sheet(1000, [60, 10, 20])));
+  const varied = sheet(1000, [0, 0, 0]);
+  varied.set([200, 80, 20, 255], 400);
+  assert.ok(!isBlank(varied));
+});
+
+test('a gap in a thinned loop is filled from a neighbour in the same slot', () => {
+  const slot = '2026-12-10T12:00:00Z';
+  assert.equal(substituteTime(slot, 10, 60, 0), '2026-12-10T11:50:00Z');
+  assert.equal(substituteTime(slot, 10, 60, 1), '2026-12-10T12:10:00Z');
+  assert.equal(substituteTime(slot, 10, 60, 2), '2026-12-10T11:40:00Z');
+  assert.equal(substituteTime(slot, 10, 20, 0), '2026-12-10T11:50:00Z');
+  // Every frame already in the loop, or a whole day: no room, skipped.
+  assert.equal(substituteTime(slot, 10, 10, 0), null);
+  assert.equal(substituteTime('2026-12-10T00:00:00Z/2026-12-10T23:59:59Z', 10, 60, 0), null);
+});
+
+test('the strip tells a frame with no heat from one that never arrived', () => {
+  const frames = [
+    { time: '2026-12-10T12:00:00Z', img: {}, spots: [] },
+    { time: '2026-12-10T13:00:00Z', img: {}, spots: [{ pixels: 2 }] },
+    { time: '2026-12-10T14:00:00Z', failed: true, why: NO_PICTURE },
+    { time: '2026-12-10T15:00:00Z' },
+  ];
+  assert.deepEqual(frameStates(frames), ['none', 'heat', 'missing', 'waiting']);
+  assert.equal(stripSaid(frames[0]), '10 Dec 12:00 UTC · no hot spots');
+  assert.equal(stripSaid(frames[2]), `10 Dec 14:00 UTC · not fetched: ${NO_PICTURE}`);
+  assert.match(stripSaid({ ...frames[1], slot: '2026-12-10T13:10:00Z' }), /nearest frame EUMETSAT has/);
+});

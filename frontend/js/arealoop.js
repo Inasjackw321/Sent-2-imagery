@@ -108,13 +108,81 @@ export function plainReason(status, detail = '') {
   if (/could not be reached|timed out|timeout/i.test(d) || status === 504) {
     return 'EUMETSAT was too slow to answer';
   }
-  if (/rather than an image|out of range|invalid.*time|no data/i.test(d)) {
-    return 'EUMETSAT has no picture for that time';
+  if (/rather than an image|out of range|invalid.*time|no data|blank/i.test(d)) {
+    return NO_PICTURE;
   }
   if (/answered (429|503)/.test(d) || status === 429) return 'EUMETSAT was busy';
   if (/answered \d+/.test(d)) return `EUMETSAT refused (${d.match(/answered (\d+)/)[1]})`;
   if (status === 0 || !status) return 'the connection dropped';
   return `the app answered ${status}`;
+}
+
+export const NO_PICTURE = 'EUMETSAT has no picture for that time';
+
+/**
+ * Whether a frame is a blank picture, which is what a WMS may send for a
+ * moment it has nothing for instead of an error: nothing drawn at all, or
+ * one flat sheet of its background -- white, as WMS fills by default, or
+ * black. Flat and some other colour is real imagery (a calm sea at night is
+ * a dull red, not nothing), so that is kept. Sampled.
+ */
+export function isBlank(data) {
+  if (!data?.length) return true;
+  let lo = 255;
+  let hi = 0;
+  let seen = false;
+  const stride = Math.max(4, Math.floor(data.length / 4 / 4000) * 4);
+  for (let i = 0; i + 3 < data.length; i += stride) {
+    if (data[i + 3] <= 8) continue;           // transparent: nothing drawn here
+    seen = true;
+    const v = (data[i] * 3 + data[i + 1] * 6 + data[i + 2]) / 10;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+    if (hi - lo > 3) return false;
+  }
+  return !seen || lo >= 250 || hi <= 2;
+}
+
+/**
+ * Another moment to ask for in place of a frame EUMETSAT has no picture for.
+ *
+ * A loop thinned to a frame every `every` minutes asks for one of the
+ * layer's frames (every `base` minutes) in each slot. If that one is a gap
+ * in the archive, a neighbour inside the same slot shows the same hour just
+ * as well: one step earlier, then later, then two. A loop of every frame
+ * has no such room, and the frame is skipped instead -- so null.
+ */
+export function substituteTime(slot, base, every, tries) {
+  if (!slot || !base || !(every > base) || slot.includes('/')) return null;
+  const room = Math.floor((every - 1) / (2 * base)) || (every > base ? 1 : 0);
+  const offsets = [];
+  for (let k = 1; k <= Math.max(1, room); k += 1) offsets.push(-k, k);
+  const off = offsets[tries % offsets.length];
+  const when = new Date(new Date(slot).getTime() + off * base * 60000);
+  return Number.isNaN(when.getTime()) ? null : when.toISOString().replace('.000Z', 'Z');
+}
+
+/**
+ * Each frame's state, for the strip: 'heat' (hot spots), 'none' (in hand,
+ * no hot spots), 'missing' (did not arrive) or 'waiting' (not asked yet).
+ */
+export function frameStates(frames) {
+  return (frames ?? []).map((f) => {
+    if (f?.failed) return 'missing';
+    if (!f?.img && !f?.spots) return 'waiting';
+    return f.spots?.length ? 'heat' : 'none';
+  });
+}
+
+/** What hovering over one frame of the strip says. */
+export function stripSaid(frame) {
+  if (!frame) return '';
+  const when = frameSaid(frame);
+  if (frame.failed) return `${when} · not fetched: ${frame.why ?? 'not served'}`;
+  if (!frame.img) return `${when} · still fetching`;
+  const n = frame.spots?.length ?? 0;
+  const swap = frame.slot && frame.slot !== frame.time ? ' (nearest frame EUMETSAT has)' : '';
+  return `${when}${swap} · ${n ? `${n} hot spot${n === 1 ? '' : 's'}` : 'no hot spots'}`;
 }
 
 /** The commonest reason among the frames that did not arrive, with how many. */
@@ -588,13 +656,19 @@ export async function startAreaLoop({
     return;
   }
   if (loop !== mine) return;
-  mine.frames = plan.frames.map((f) => ({ ...f, url: null, img: null, failed: false }));
+  mine.frames = plan.frames.map((f) => ({
+    ...f, slot: f.time, tries: 0, url: null, img: null, failed: false,
+  }));
   mine.wms = plan.wms;
   mine.title = plan.title || title;
   mine.view = isHeat(mine.title) ? 'thermal' : 'picture';
   mine.daily = Boolean(plan.daily);
   mine.span = spanSaid(plan);
   mine.format = plan.format || 'image/jpeg';
+  // The layer's own cadence and the loop's, so a gap in EUMETSAT's archive
+  // can be filled from a neighbouring frame in the same slot.
+  mine.base = plan.daily ? 0 : (plan.step_minutes ?? 10);
+  mine.every = plan.daily ? 0 : (plan.every_minutes ?? mine.base);
   if (mine.daily) mine.speed = DAILY_SPEED;
   if (!mine.frames.length) {
     toast('No frames of that product are held for that period.', 'err');
@@ -653,8 +727,15 @@ async function retryMissing(mine, rounds = RETRY_ROUNDS) {
     await new Promise((done) => setTimeout(done, wait));
     if (loop !== mine) return;
     for (const i of again) {
-      mine.frames[i].failed = false;
+      const frame = mine.frames[i];
+      frame.failed = false;
       mine.missing -= 1;
+      frame.tries = (frame.tries ?? 0) + 1;
+      // A gap in the archive: ask for the nearest frame it has in the same
+      // slot. Anything else: the same moment again.
+      const alt = frame.why === NO_PICTURE
+        ? substituteTime(frame.slot ?? frame.time, mine.base, mine.every, frame.tries - 1) : null;
+      frame.time = alt ?? frame.slot ?? frame.time;
     }
     updateLoader();
     // Newest first, as the first pass.
@@ -694,7 +775,11 @@ async function fetchFrame(mine, i) {
       throw Object.assign(new Error(blob.type), { why: plainReason(200, 'rather than an image') });
     }
     const raw = await picture(blob);
-    const { hot, thermal, spots, drawn } = await heated(raw.img, mine.format, mine.pxPerKm);
+    const { hot, thermal, spots, drawn, blank } = await heated(raw.img, mine.format, mine.pxPerKm);
+    if (blank) {
+      URL.revokeObjectURL(raw.url);
+      throw Object.assign(new Error('blank'), { why: NO_PICTURE });
+    }
     if (loop !== mine) {
       for (const copy of [raw, hot, thermal]) if (copy) URL.revokeObjectURL(copy.url);
       return;
@@ -744,6 +829,8 @@ async function heated(img, format = 'image/jpeg', pxPerKm = 1) {
     const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const radius = localRadius(pxPerKm);
     drawn = drawnShare(pixels.data);
+    // A flat, one-colour picture is EUMETSAT having nothing for that moment.
+    if (isBlank(pixels.data)) return { hot: null, thermal: null, spots: [], drawn, blank: true };
     // Found on the frame as it came, before either drawing changes it.
     spots = hotSpots(pixels.data, canvas.width, canvas.height, radius);
     const original = new Uint8ClampedArray(pixels.data);
@@ -944,7 +1031,13 @@ function buildBar() {
     }, '📷'),
     trace: el('canvas', {
       class: 'loop-trace', height: '26',
-      title: 'Heat in each frame: click to jump to it',
+      title: 'Heat in each frame — coloured: hot spots, grey: no hot spots, '
+        + 'pale blue: not fetched. Click to jump to a frame.',
+      onmousemove: (e) => {
+        const r = e.target.getBoundingClientRect();
+        const i = frameAtFraction(loop.frames.length, (e.clientX - r.left) / r.width);
+        e.target.title = stripSaid(loop.frames[i]);
+      },
       onclick: (e) => {
         const r = e.target.getBoundingClientRect();
         const i = frameAtFraction(loop.frames.length, (e.clientX - r.left) / r.width);
@@ -983,20 +1076,37 @@ function drawTrace() {
   const height = canvas.height;
   const ctx = canvas.getContext('2d');
   const trace = heatTrace(loop.frames);
+  const states = frameStates(loop.frames);
   const most = Math.max(1, ...trace.map((v) => v ?? 0));
   const each = width / Math.max(1, trace.length);
+  const w = Math.max(1, each - 0.5);
   ctx.clearRect(0, 0, width, height);
-  trace.forEach((v, i) => {
+  states.forEach((state, i) => {
     const x = i * each;
-    if (v == null) {
-      ctx.fillStyle = 'rgba(255,255,255,.06)';
-      ctx.fillRect(x, height - 2, Math.max(1, each - 0.5), 2);
+    if (state === 'missing') {
+      // Did not arrive: pale blue the full height, a colour the heat scale
+      // never uses, so a gap reads as a gap and never as heat.
+      ctx.fillStyle = 'rgba(79,195,247,.28)';
+      ctx.fillRect(x, 0, w, height);
+      ctx.fillStyle = '#4fc3f7';
+      ctx.fillRect(x, 0, w, 2);
       return;
     }
-    const h = v > 0 ? Math.max(3, (Math.sqrt(v) / Math.sqrt(most)) * (height - 2)) : 1;
-    ctx.fillStyle = v > 0 ? `rgb(${thermalColour(0.45 + 0.55 * (v / most)).join(',')})`
-      : 'rgba(255,255,255,.18)';
-    ctx.fillRect(x, height - h, Math.max(1, each - 0.5), h);
+    if (state === 'waiting') {
+      ctx.fillStyle = 'rgba(255,255,255,.08)';
+      ctx.fillRect(x, height - 2, w, 2);
+      return;
+    }
+    if (state === 'none') {
+      // In hand, nothing hot: a plain grey stub, so the picture is clearly there.
+      ctx.fillStyle = 'rgba(160,170,190,.55)';
+      ctx.fillRect(x, height - 4, w, 4);
+      return;
+    }
+    const v = trace[i];
+    const h = Math.max(5, (Math.sqrt(v) / Math.sqrt(most)) * (height - 2));
+    ctx.fillStyle = `rgb(${thermalColour(0.45 + 0.55 * (v / most)).join(',')})`;
+    ctx.fillRect(x, height - h, w, h);
   });
   if (loop.at >= 0) {
     ctx.fillStyle = '#ffffff';
