@@ -715,19 +715,32 @@ def whereis(lat: float = Query(..., ge=-90, le=90),
 
 @app.get("/api/copernicus/history")
 def copernicus_history(layer: str = Query(..., min_length=1, max_length=200),
-                       hours: float = Query(48, gt=0, le=48),
+                       hours: float = Query(48, gt=0, le=copernicus.MOST_HISTORY_HOURS),
                        days: int = Query(copernicus.AREA_DAYS, ge=1,
-                                         le=copernicus.MOST_AREA_DAYS)) -> dict:
-    """Every frame of one Meteosat product over the last `hours`, oldest first.
+                                         le=copernicus.MOST_AREA_DAYS),
+                       end: str = Query("", max_length=40),
+                       every: int = Query(0, ge=0, le=24 * 60)) -> dict:
+    """The frames of one live product over an area loop's period, oldest first.
 
-    For the area loop: the page fetches one picture of the area per frame
-    through /api/copernicus/wms, so two days of a fire is a few hundred small
-    images that this app holds once fetched.
+    `hours` (Meteosat) or `days` (a satellite that flies over) back from
+    `end`, or from the newest frame without one, a frame every `every`
+    minutes (0: as often as fits). The page fetches one picture of the area
+    per frame through /api/copernicus/wms, which holds them once fetched.
     """
+    if end:
+        try:
+            when = dt.datetime.fromisoformat(end.replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(422, "end is not a date and time")
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=dt.timezone.utc)
+        end = when.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
-        return copernicus.history(_live_catalogue(), layer, hours, days)
+        return copernicus.history(_live_catalogue(), layer, hours, days,
+                                  end=end or None, every=every or None)
     except copernicus.CopernicusError as exc:
-        raise _fail(exc, 400 if "not a layer" in str(exc) else 502)
+        said = str(exc)
+        raise _fail(exc, 400 if ("not a layer" in said or "holds this" in said) else 502)
 
 
 @app.get("/api/copernicus/wms")

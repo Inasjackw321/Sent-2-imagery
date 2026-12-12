@@ -307,3 +307,52 @@ test('a big fire does not hide itself by raising its own surroundings', () => {
   assert.equal(spots.length, 1);
   assert.ok(spots[0].pixels > 50);
 });
+
+import {
+  frameAtFraction, heatSaid, heatTrace, keyAction, tagSaid,
+} from '../frontend/js/arealoop.js';
+
+const fr = (time, spots) => ({ time, spots });
+
+test('the bar\'s tag says how long the loop is', () => {
+  const two = [fr('2026-12-08T12:00:00Z'), fr('2026-12-10T12:00:00Z')];
+  assert.equal(tagSaid(two, false), '48 h · area');
+  const week = [fr('2026-12-03T12:00:00Z'), fr('2026-12-10T12:00:00Z')];
+  assert.equal(tagSaid(week, false), '7 d · area');
+  assert.equal(tagSaid([fr('a'), fr('b'), fr('c')], true), '3 d · area');
+  assert.equal(tagSaid([], false), 'area');
+});
+
+test('the heat strip adds up each frame\'s hot spots, nothing for frames not in hand', () => {
+  const frames = [fr('t0', []), fr('t1', [{ pixels: 3 }, { pixels: 2 }]), fr('t2')];
+  assert.deepEqual(heatTrace(frames), [0, 5, null]);
+});
+
+test('it says when the heat first showed and when it was greatest', () => {
+  const frames = [
+    fr('2026-12-09T03:00:00Z', []), fr('2026-12-09T03:10:00Z', [{ pixels: 1 }]),
+    fr('2026-12-09T03:20:00Z', [{ pixels: 9 }]), fr('2026-12-09T03:30:00Z', [])];
+  const said = heatSaid(frames);
+  assert.match(said, /^First hot spot 9 Dec 03:10 UTC/);
+  assert.match(said, /most at 9 Dec 03:20 UTC/);
+  assert.match(said, /hot in 2 of 4 frames/);
+  assert.equal(heatSaid([fr('x', [])]), 'No hot spots in the frames so far');
+  assert.equal(heatSaid([fr('x')]), '');
+});
+
+test('a click along the strip lands on the frame under it', () => {
+  assert.equal(frameAtFraction(100, 0), 0);
+  assert.equal(frameAtFraction(100, 0.5), 50);
+  assert.equal(frameAtFraction(100, 1), 99);
+  assert.equal(frameAtFraction(100, -1), 0);
+  assert.equal(frameAtFraction(0, 0.5), -1);
+});
+
+test('keys: space plays, arrows step, shift steps ten, Esc closes', () => {
+  assert.equal(keyAction(' '), 'toggle');
+  assert.equal(keyAction('ArrowLeft'), 'back');
+  assert.equal(keyAction('ArrowRight', true), 'on10');
+  assert.equal(keyAction('Home'), 'first');
+  assert.equal(keyAction('Escape'), 'close');
+  assert.equal(keyAction('q'), null);
+});

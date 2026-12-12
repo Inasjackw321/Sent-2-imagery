@@ -49,8 +49,12 @@ export const api = {
   // Names the Ollama model to read with; null lets the backend choose from
   // whatever is installed.
   copernicus: () => request('/api/copernicus', { method: 'GET' }),
-  copernicusHistory: (layer, hours = 48, days = 14) => request(
-    `/api/copernicus/history?${new URLSearchParams({ layer, hours, days })}`, { method: 'GET' }),
+  // {hours, days, end, every}: how long, ending when (empty for the newest
+  // frame), and minutes between frames (0 for as often as fits).
+  copernicusHistory: (layer, { hours = 48, days = 14, end = '', every = 0 } = {}) => request(
+    `/api/copernicus/history?${new URLSearchParams({
+      layer, hours, days, ...(end ? { end } : {}), ...(every ? { every } : {}),
+    })}`, { method: 'GET' }),
 
   // Several passes as one animated GIF. Raw, because it comes back as
   // a file rather than as JSON with a data URL in it -- a dozen frames

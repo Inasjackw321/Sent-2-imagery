@@ -609,13 +609,20 @@ def layers(refresh: bool = False) -> dict[str, Any]:
 # of the whole view, so two days is a few hundred small images rather than
 # tens of thousands of tiles.
 
-# The longest history offered, in hours. Two days at Meteosat's ten minutes is
-# 288 frames.
-MOST_HISTORY_HOURS = 48
+# The longest history offered, in hours: a fortnight, which is a fire's
+# whole life. Two days at Meteosat's ten minutes is 288 frames; longer than
+# that is thinned to a frame every so many minutes (see every_for), so a
+# fortnight is a frame an hour or so rather than two thousand pictures.
+MOST_HISTORY_HOURS = 24 * 14
 
 # And a ceiling on the frames whatever the cadence, so a layer declaring a
 # one-minute period cannot turn a request into thousands of fetches.
 MOST_HISTORY_FRAMES = 300
+
+# The spacings a long loop is thinned to, in minutes. Only those that are a
+# whole number of the layer's own steps are used, so every frame asked for is
+# one the service actually has.
+EVERY_CHOICES = (10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 720, 1440)
 
 
 def find_layer(found: dict[str, Any], layer_id: str) -> tuple[dict, dict] | None:
@@ -627,28 +634,65 @@ def find_layer(found: dict[str, Any], layer_id: str) -> tuple[dict, dict] | None
     return None
 
 
-def history_frames(entry: dict[str, Any], hours: float,
-                   now: dt.datetime | None = None) -> list[dict[str, str]]:
-    """Every frame of one staring layer over the last `hours`, oldest first.
+def _when(stamp: str) -> dt.datetime:
+    when = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    return when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)
 
-    Counted back from its newest frame at its own cadence, and stopped at the
-    oldest the service says it holds -- a frame from before that is a refusal
-    waiting to happen, so it is not asked for.
+
+def every_for(hours: float, step: int, every: int | None = None) -> int:
+    """Minutes between frames: the one asked for, or the finest that fits.
+
+    Rounded up to a whole number of the layer's own steps -- a frame between
+    two of its frames does not exist -- and widened if the one asked for
+    would come to more frames than MOST_HISTORY_FRAMES.
+    """
+    step = max(1, int(step))
+    fits = lambda m: hours * 60 / m <= MOST_HISTORY_FRAMES  # noqa: E731
+    if every:
+        want = max(step, -(-int(every) // step) * step)
+        if fits(want):
+            return want
+    for m in (step, *EVERY_CHOICES):
+        if m >= step and m % step == 0 and fits(m):
+            return m
+    return max(step, -(-int(hours * 60 / MOST_HISTORY_FRAMES) // step) * step)
+
+
+def history_frames(entry: dict[str, Any], hours: float,
+                   now: dt.datetime | None = None, end: str | None = None,
+                   every: int | None = None) -> list[dict[str, str]]:
+    """Every frame of one staring layer over `hours`, oldest first.
+
+    Counted back from its newest frame -- or from `end`, for a loop of some
+    earlier time -- at its own cadence or every `every` minutes, and stopped
+    at the oldest the service says it holds: a frame from before that is a
+    refusal waiting to happen, so it is not asked for.
     """
     newest = entry.get("newest")
     if not newest:
         return []
-    end = dt.datetime.fromisoformat(newest.replace("Z", "+00:00"))
-    step = dt.timedelta(minutes=max(1, int(entry.get("step_minutes") or 10)))
-    hours = min(max(float(hours), 0.0), MOST_HISTORY_HOURS)
-    # Two days at ten minutes is 288 frames: the newest and the 287 before it.
-    count = int(dt.timedelta(hours=hours) / step)
+    last = _when(newest)
+    base = max(1, int(entry.get("step_minutes") or 10))
+    step = dt.timedelta(minutes=base)
     held = entry.get("oldest")
-    if held:
-        start = dt.datetime.fromisoformat(held.replace("Z", "+00:00"))
-        count = min(count, int((end - start) / step) + 1)
+    start = _when(held) if held else None
+    if end:
+        want = _when(end)
+        if start is not None and want < start:
+            raise CopernicusError(
+                f"EUMETSAT holds this product back to {start:%d %b %Y %H:%M} UTC "
+                "and no further")
+        if want < last:
+            # Onto the layer's own grid of frames, at or before the moment asked.
+            last -= step * -(-(last - want) // step)
+    hours = min(max(float(hours), 0.0), MOST_HISTORY_HOURS)
+    gap = dt.timedelta(minutes=every_for(hours, base, every))
+    # Two days at ten minutes is 288 frames: the newest and the 287 before it.
+    count = int(dt.timedelta(hours=hours) / gap)
+    if start is not None:
+        count = min(count, int((last - start) / gap) + 1)
     count = max(0, min(count, MOST_HISTORY_FRAMES))
-    moments = [end - step * n for n in range(count - 1, -1, -1)]
+    moments = [last - gap * n for n in range(count - 1, -1, -1)]
     return [{"label": when.strftime("%H:%M"), "at": when.date().isoformat(),
              "time": mtg._stamp(when)} for when in moments]
 
@@ -662,7 +706,7 @@ MOST_AREA_DAYS = 31
 
 
 def history_days(entry: dict[str, Any], days: int,
-                 as_date: bool = False) -> list[dict[str, str]]:
+                 as_date: bool = False, end: str | None = None) -> list[dict[str, str]]:
     """The last `days` whole days of one fly-over layer, oldest first.
 
     Asked for as the range that covers each day, as the live panel does,
@@ -672,12 +716,18 @@ def history_days(entry: dict[str, Any], days: int,
     newest = entry.get("newest")
     if not newest:
         return []
-    end = dt.datetime.fromisoformat(newest.replace("Z", "+00:00")).date()
-    days = max(1, min(int(days), MOST_AREA_DAYS))
-    first = end - dt.timedelta(days=days - 1)
+    end_day = _when(newest).date()
+    if end:
+        end_day = min(end_day, _when(end).date())
     held = entry.get("oldest")
+    if held and end_day < _when(held).date():
+        raise CopernicusError(
+            f"The service holds this product back to {_when(held):%d %b %Y} and no further")
+    days = max(1, min(int(days), MOST_AREA_DAYS))
+    first = end_day - dt.timedelta(days=days - 1)
     if held:
-        first = max(first, dt.datetime.fromisoformat(held.replace("Z", "+00:00")).date())
+        first = max(first, _when(held).date())
+    end = end_day
     out = []
     day = first
     while day <= end:
@@ -690,12 +740,36 @@ def history_days(entry: dict[str, Any], days: int,
     return out
 
 
+def span_said(frames: list[dict[str, str]], daily: bool, every: int,
+              ended_early: bool) -> str:
+    """"last 48 hours", "last 7 days", or "3 days to 9 Dec 14:00 UTC"."""
+    if not frames:
+        return "nothing held"
+    if daily:
+        length = f"{len(frames)} day{'s' if len(frames) != 1 else ''}"
+    else:
+        hours = round(len(frames) * every / 60)
+        length = (f"{round(hours / 24)} days" if hours >= 72 and hours % 24 == 0
+                  else f"{hours} hours")
+    if not ended_early:
+        return f"last {length}"
+    last = frames[-1]
+    if daily:
+        d = _when(last["at"])
+        return f"{length} to {d.day} {d:%b %Y}"
+    d = _when(last["time"])
+    return f"{length} to {d.day} {d:%b %H:%M} UTC"
+
+
 def history(found: dict[str, Any], layer_id: str, hours: float,
-            days: int = AREA_DAYS) -> dict[str, Any]:
+            days: int = AREA_DAYS, end: str | None = None,
+            every: int | None = None) -> dict[str, Any]:
     """The frames to fetch for an area loop of one layer.
 
-    Meteosat, which stares: every frame of the last `hours` (see
-    history_frames). A satellite that flies over: the last `days` whole days.
+    Meteosat, which stares: its frames over `hours`, every `every` minutes
+    (see history_frames). A satellite that flies over: `days` whole days.
+    Either ends at `end` if given -- a loop of last week's fire -- or at the
+    newest frame.
     """
     hit = find_layer(found, layer_id)
     if hit is None:
@@ -705,13 +779,24 @@ def history(found: dict[str, Any], layer_id: str, hours: float,
     # products from both kinds of orbit and from two services.
     daily = bool(entry.get("spans_days", family.get("spans_days")))
     as_date = bool(entry.get("time_as_date", family.get("time_as_date")))
-    frames = history_days(entry, days, as_date=as_date) if daily else history_frames(entry, hours)
-    step = 24 * 60 if daily else (entry.get("step_minutes") or 10)
+    base = int(entry.get("step_minutes") or 10)
+    if daily:
+        frames = history_days(entry, days, as_date=as_date, end=end)
+        gap = 24 * 60
+    else:
+        frames = history_frames(entry, hours, end=end, every=every)
+        capped = min(max(float(hours), 0.0), MOST_HISTORY_HOURS)
+        gap = every_for(capped, base, every)
+    newest = entry.get("newest")
+    ended_early = bool(frames and newest and (
+        frames[-1]["at"] < _when(newest).date().isoformat() if daily
+        else frames[-1]["time"] != mtg._stamp(_when(newest))))
     return {"layer": layer_id, "title": entry.get("title"), "family": family["short"],
-            "daily": daily, "step_minutes": step, "frames": frames,
-            "hours": round(len(frames) * step / 60, 1),
-            "span": (f"last {len(frames)} days" if daily
-                     else f"last {round(len(frames) * step / 60)} hours"),
+            "daily": daily, "step_minutes": gap if daily else base,
+            "every_minutes": gap, "frames": frames,
+            "hours": round(len(frames) * gap / 60, 1),
+            "span": span_said(frames, daily, gap, ended_early),
+            "newest": newest, "oldest": entry.get("oldest"),
             # A day of a polar orbiter has gaps between its swaths, and a
             # transparent PNG shows the map through them; a JPEG would paint
             # them black. Meteosat's disc has no gaps, and a JPEG is a tenth
@@ -775,6 +860,9 @@ def demo_tile(asked: dict[str, str]) -> bytes:
 def demo() -> dict[str, Any]:
     """The same shape as a live answer, for the build with no network."""
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    # On the ten minutes, as the real frames are: a newest frame that moved
+    # by seconds between two asks would put a loop a frame off its end.
+    now = now.replace(minute=now.minute - now.minute % 10, second=0)
     by_key = {f["key"]: f for f in FAMILIES}
 
     def entry(ident: str, title: str, *, spans: bool = True,
@@ -784,7 +872,8 @@ def demo() -> dict[str, Any]:
         family = by_key["mtg"] if not spans else by_key["sentinel-3"]
         return {"id": ident, "title": title, "time_default": stamp,
                 "newest": stamp, "age_minutes": minutes, "live": True,
-                "oldest": mtg._stamp(when - dt.timedelta(days=3)),
+                # Two weeks held, so the demo can show a long look-back.
+                "oldest": mtg._stamp(when - dt.timedelta(days=30)),
                 # Built the same way the live answer builds them, so the
                 # offline build cannot grow a scrubber the real one never
                 # shows -- or lose one it does.

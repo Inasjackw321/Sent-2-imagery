@@ -1,11 +1,14 @@
 // The history of a live satellite product over one place you mark out:
-// Meteosat's last 48 hours at ten minutes, or for a satellite that flies over
-// once a day -- Sentinel-3, Sentinel-5P, Metop -- its last two weeks of days.
+// Meteosat's frames over up to a fortnight, ending now or at any moment
+// EUMETSAT still holds; or for a satellite that flies over once a day --
+// Sentinel-3, Sentinel-5P, Metop -- up to a month of days. loopperiod.js asks
+// how far back.
 //
 // The live layer's loop is the last eight hours over whatever is on screen.
 // This answers the other question: a fire you want to watch start, spread and
-// die down -- which is what the Fire Temperature RGB is for -- over the last
-// 48 hours, played as a loop over the box you drew, and saved as a video.
+// die down -- which is what the Fire Temperature RGB is for -- played as a
+// loop over the box you drew, its heat charted frame by frame, and saved as a
+// video or a still.
 //
 // One picture of the area per frame rather than map tiles: 288 small images
 // for two days instead of tens of thousands of tiles. They come through this
@@ -13,6 +16,7 @@
 // so the canvas the video is recorded from is not tainted.
 
 import { api } from './api.js';
+import { choosePeriod } from './loopperiod.js';
 import { el, savePicture, toast } from './ui.js';
 import { openVideoEditor } from './videoeditor.js';
 import {
@@ -417,14 +421,84 @@ export function spanSaid(plan) {
   return span.charAt(0).toUpperCase() + span.slice(1);
 }
 
+/** The short tag at the start of the loop bar: "48 h · area", "7 d · area". */
+export function tagSaid(frames, daily) {
+  if (!frames?.length) return 'area';
+  if (daily) return `${frames.length} d · area`;
+  const h = spanHours(frames);
+  return h >= 72 ? `${Math.round(h / 24)} d · area` : `${h} h · area`;
+}
+
+/**
+ * How much heat each frame holds, for the strip under the scrubber: the
+ * hot-spot pixels added up, or null for a frame not in hand yet.
+ */
+export function heatTrace(frames) {
+  return (frames ?? []).map((f) => (f?.spots
+    ? f.spots.reduce((sum, s) => sum + (s.pixels || 1), 0) : null));
+}
+
+/** "First hot spot 9 Dec 03:20 UTC · most at 12 Dec 14:00 UTC", or why not. */
+export function heatSaid(frames) {
+  const trace = heatTrace(frames);
+  const first = trace.findIndex((v) => v > 0);
+  if (first < 0) {
+    return trace.some((v) => v != null) ? 'No hot spots in the frames so far' : '';
+  }
+  let most = first;
+  trace.forEach((v, i) => { if (v > (trace[most] ?? 0)) most = i; });
+  const hot = trace.filter((v) => v > 0).length;
+  return `First hot spot ${frameSaid(frames[first])} · most at ${frameSaid(frames[most])}`
+    + ` · hot in ${hot} of ${trace.filter((v) => v != null).length} frames`;
+}
+
+/** The frame a click at `fraction` (0-1) across the heat strip means. */
+export function frameAtFraction(count, fraction) {
+  if (!count) return -1;
+  return Math.min(count - 1, Math.max(0, Math.floor(fraction * count)));
+}
+
+/** What a key does to an open loop, or null for a key it ignores. */
+export function keyAction(key, shift = false) {
+  switch (key) {
+    case ' ': case 'k': return 'toggle';
+    case 'ArrowLeft': case ',': return shift ? 'back10' : 'back';
+    case 'ArrowRight': case '.': return shift ? 'on10' : 'on';
+    case 'Home': return 'first';
+    case 'End': return 'last';
+    case 'Escape': return 'close';
+    default: return null;
+  }
+}
+
 // ── Loading ────────────────────────────────────────────────────
 
 /**
- * Fetch every frame of `layer` over `bounds` for the last `hours`, and play it.
- * Replaces any loop already open.
+ * Ask how far back to look over `bounds`, then fetch and play it. `layer` is
+ * the live panel's layer entry: its id, title, cadence and how far back it is
+ * held. Resolves false if the choice was cancelled.
  */
-export async function startAreaLoop({ layerId, title, bounds, hours = 48 }) {
+export async function askAndStartAreaLoop({ layer, bounds, last = null }) {
+  const info = {
+    title: layer.title, step: layer.step_minutes ?? 10, newest: layer.newest,
+    oldest: layer.oldest, daily: Boolean(layer.spans_days ?? !layer.animates),
+  };
+  const period = await choosePeriod(info, last);
+  if (!period) return false;
+  await startAreaLoop({ layerId: layer.id, title: layer.title, bounds, period, layer });
+  return true;
+}
+
+/**
+ * Fetch every frame of `layer` over `bounds` for `period` -- {hours, days,
+ * end, every}, the last 48 hours if not given -- and play it. Replaces any
+ * loop already open.
+ */
+export async function startAreaLoop({
+  layerId, title, bounds, hours = 48, period = null, layer = null,
+}) {
   closeLoop();
+  const asked = { hours, days: 14, end: '', every: 0, ...(period ?? {}) };
   const sw = L.CRS.EPSG3857.project(bounds.getSouthWest());
   const ne = L.CRS.EPSG3857.project(bounds.getNorthEast());
   const box = [sw.x, sw.y, ne.x, ne.y];
@@ -437,7 +511,7 @@ export async function startAreaLoop({ layerId, title, bounds, hours = 48 }) {
 
   const abort = new AbortController();
   loop = {
-    layerId, title, bounds, box, size, pxPerKm, abort, frames: [], at: -1,
+    layerId, title, bounds, box, size, pxPerKm, abort, frames: [], at: -1, asked, layer,
     done: 0, missing: 0, playing: null, speed: DEFAULT_SPEED, filming: null,
     // On from the start for a heat product, where the hottest pixels are the
     // point; off for anything else, whose colours it would only distort.
@@ -460,7 +534,7 @@ export async function startAreaLoop({ layerId, title, bounds, hours = 48 }) {
 
   let plan;
   try {
-    plan = await api.copernicusHistory(layerId, hours);
+    plan = await api.copernicusHistory(layerId, asked);
   } catch (err) {
     toast(`Could not list the frames: ${err.message}`, 'err');
     closeLoop();
@@ -476,7 +550,7 @@ export async function startAreaLoop({ layerId, title, bounds, hours = 48 }) {
   mine.format = plan.format || 'image/jpeg';
   if (mine.daily) mine.speed = DAILY_SPEED;
   if (!mine.frames.length) {
-    toast('EUMETSAT is not holding any frames of that product to fetch.', 'err');
+    toast('No frames of that product are held for that period.', 'err');
     closeLoop();
     return;
   }
@@ -754,21 +828,148 @@ function buildBar() {
       onchange: (e) => setView(e.target.value),
     }, ...VIEWS.map(([value, label]) => el('option', { value, selected: value === loop.view }, label))),
     spots: el('span', { class: 'loop-spots' }),
+    period: el('button', {
+      class: 'loop-heat', title: 'Look further back, or at another time: choose the period again',
+      onclick: () => repick(),
+    }, '🕘 Period'),
+    still: el('button', {
+      class: 'loop-heat', title: 'Save this frame as a PNG, stamped with its time',
+      onclick: () => saveStill(),
+    }, '📷'),
+    trace: el('canvas', {
+      class: 'loop-trace', height: '26',
+      title: 'Heat in each frame: click to jump to it',
+      onclick: (e) => {
+        const r = e.target.getBoundingClientRect();
+        const i = frameAtFraction(loop.frames.length, (e.clientX - r.left) / r.width);
+        const at = loop.frames[i]?.img ? i : nextHeld(loop.frames, i, 1);
+        if (at >= 0) { pause(); loop.touched = true; show(at); }
+      },
+    }),
+    traceSaid: el('div', { class: 'loop-trace-said' }),
     rec: el('button', {
       class: 'cop-rec',
       onclick: () => (loop.filming ? (loop.filming.stop = true) : film()),
     }),
   };
   loop.bar = parts;
+  // The heat strip only for a heat product: for anything else the "hot
+  // spots" are just its reddest pixels, and charting them would mislead.
+  const charted = isHeat(loop.title);
   const bar = el('div', { class: 'loop-bar', id: 'loopBar' },
-    el('span', { class: 'loop-tag', title: loop.title },
-      loop.daily ? `${loop.frames.length} days · area` : '48 h · area'),
-    parts.play, parts.back, parts.scrub, parts.on, parts.when, parts.speed, parts.heat,
-    parts.spots, parts.rec,
-    el('button', { class: 'loop-x', title: 'Close the area loop', onclick: closeLoop }, '✕'));
+    el('div', { class: 'loop-row' },
+      el('span', { class: 'loop-tag', title: `${loop.title} · ${loop.span}` },
+        tagSaid(loop.frames, loop.daily)),
+      parts.play, parts.back, parts.scrub, parts.on, parts.when, parts.speed, parts.heat,
+      parts.spots, parts.period, parts.still, parts.rec,
+      el('button', { class: 'loop-x', title: 'Close the area loop (Esc)', onclick: closeLoop }, '✕')),
+    charted ? el('div', { class: 'loop-trace-row' }, parts.trace, parts.traceSaid) : null);
   document.querySelector('.stage')?.append(bar);
   refreshBar();
 }
+
+/** Draw the heat strip: a bar per frame, the frame showing marked. */
+function drawTrace() {
+  const canvas = loop?.bar?.trace;
+  if (!canvas?.isConnected) return;
+  const width = Math.max(60, Math.round(canvas.clientWidth || 300));
+  if (canvas.width !== width) canvas.width = width;
+  const height = canvas.height;
+  const ctx = canvas.getContext('2d');
+  const trace = heatTrace(loop.frames);
+  const most = Math.max(1, ...trace.map((v) => v ?? 0));
+  const each = width / Math.max(1, trace.length);
+  ctx.clearRect(0, 0, width, height);
+  trace.forEach((v, i) => {
+    const x = i * each;
+    if (v == null) {
+      ctx.fillStyle = 'rgba(255,255,255,.06)';
+      ctx.fillRect(x, height - 2, Math.max(1, each - 0.5), 2);
+      return;
+    }
+    const h = v > 0 ? Math.max(3, (Math.sqrt(v) / Math.sqrt(most)) * (height - 2)) : 1;
+    ctx.fillStyle = v > 0 ? `rgb(${thermalColour(0.45 + 0.55 * (v / most)).join(',')})`
+      : 'rgba(255,255,255,.18)';
+    ctx.fillRect(x, height - h, Math.max(1, each - 0.5), h);
+  });
+  if (loop.at >= 0) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(Math.min(width - 2, loop.at * each + each / 2 - 1), 0, 2, height);
+  }
+  loop.bar.traceSaid.textContent = heatSaid(loop.frames);
+}
+
+/** Choose the period again over the same box, and fetch it. */
+async function repick() {
+  if (!loop || loop.filming) return;
+  const { layerId, title, bounds, asked, layer } = loop;
+  pause();
+  const info = layer ?? { id: layerId, title, newest: null };
+  if (!info.newest) {
+    // Opened without the panel's layer entry: nothing to say how far back.
+    toast('Pick the product in the live panel and highlight the area again.', 'warn');
+    return;
+  }
+  await askAndStartAreaLoop({ layer: info, bounds, last: asked });
+}
+
+/** Save the frame on screen, as it is drawn, with its time and the credit. */
+async function saveStill() {
+  const frame = loop?.frames[Math.max(0, loop.at)];
+  if (!frame?.img) return;
+  // The drawing on screen: the thermal, heat-contrast or plain picture.
+  const { img } = frame;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const pad = Math.max(6, Math.round(canvas.width / 80));
+  const size = Math.max(11, Math.round(canvas.width / 45));
+  ctx.font = `600 ${size}px system-ui, sans-serif`;
+  const lines = [`${loop.title} · ${frameSaid(frame)}`, CREDIT];
+  const w = Math.max(...lines.map((l) => ctx.measureText(l).width)) + pad * 2;
+  ctx.fillStyle = 'rgba(10,12,16,.72)';
+  ctx.fillRect(0, canvas.height - (size * 1.35 * lines.length + pad * 1.5), w, canvas.height);
+  ctx.fillStyle = '#ffffff';
+  lines.forEach((line, i) => {
+    ctx.font = `${i ? 400 : 600} ${i ? Math.round(size * 0.8) : size}px system-ui, sans-serif`;
+    ctx.fillText(line, pad, canvas.height - pad - (lines.length - 1 - i) * size * 1.35);
+  });
+  const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+  if (!blob) return;
+  const stamp = (frame.time ?? '').split('/')[0].slice(0, 16).replace(/[:T-]/g, '');
+  await savePicture(blob, `${(loop.layerId ?? 'meteosat').split(':').pop()}_${stamp}_kaldockhi.png`,
+    { title: loop.title, what: 'Frame' });
+}
+
+/** Keys while a loop is open: space plays, arrows step, Esc closes. */
+function onKey(e) {
+  if (!loop || e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target;
+  if (t?.closest?.('input, textarea, select, [contenteditable], dialog')) return;
+  if (document.querySelector('dialog[open]')) return;
+  const act = keyAction(e.key, e.shiftKey);
+  if (!act) return;
+  // Caught first, and kept: the map would otherwise take the arrows to pan.
+  e.preventDefault();
+  e.stopPropagation();
+  if (act === 'close') { closeLoop(); return; }
+  if (act === 'toggle') { if (loop.playing) pause(); else play(); return; }
+  if (loop.filming) return;
+  pause();
+  loop.touched = true;
+  const last = loop.frames.length - 1;
+  let i;
+  if (act === 'first') i = loop.frames[0]?.img ? 0 : nextHeld(loop.frames, 0, 1);
+  else if (act === 'last') i = loop.frames[last]?.img ? last : nextHeld(loop.frames, last, -1);
+  else {
+    const by = { back: -1, on: 1, back10: -10, on10: 10 }[act];
+    i = nextHeld(loop.frames, Math.max(0, loop.at), by);
+  }
+  if (i >= 0) show(i);
+}
+if (typeof window !== 'undefined') window.addEventListener('keydown', onKey, true);
 
 function refreshBar() {
   const parts = loop?.bar;
@@ -789,6 +990,9 @@ function refreshBar() {
   parts.rec.disabled = loop.done < 2;
   parts.heat.value = loop.view;
   parts.heat.disabled = filming;
+  parts.period.disabled = filming;
+  parts.still.disabled = !loop.frames[at]?.img || filming;
+  drawTrace();
   const spots = loop.frames[at]?.spots;
   parts.spots.hidden = loop.view === 'picture' || !spots;
   parts.spots.textContent = spotsSaid(spots);

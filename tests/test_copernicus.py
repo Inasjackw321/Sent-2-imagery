@@ -1029,10 +1029,14 @@ class TestTwoDaysOverAnArea:
     def test_its_own_cadence(self):
         assert len(copernicus.history_frames(self.entry(step_minutes=15), 48)) == 192
 
-    def test_never_more_than_two_days_or_the_frame_ceiling(self):
-        assert len(copernicus.history_frames(self.entry(), 500)) == 288
+    def test_never_more_than_the_frame_ceiling(self):
+        # 500 hours is cut to a fortnight, thinned to fit the ceiling.
+        long = copernicus.history_frames(self.entry(), 500)
+        assert len(long) <= copernicus.MOST_HISTORY_FRAMES
+        first = dt.datetime.fromisoformat(long[0]["time"].replace("Z", "+00:00"))
+        assert dt.datetime(2026, 11, 7, 12, tzinfo=dt.timezone.utc) - first <= dt.timedelta(days=14)
         fast = copernicus.history_frames(self.entry(step_minutes=1), 48)
-        assert len(fast) == copernicus.MOST_HISTORY_FRAMES
+        assert len(fast) <= copernicus.MOST_HISTORY_FRAMES
 
     def test_nothing_without_a_newest_frame(self):
         assert copernicus.history_frames({"id": "x"}, 48) == []
@@ -1091,7 +1095,7 @@ class TestTwoDaysOverAnArea:
         assert client.get("/api/copernicus/history",
                           params={"layer": "mtg_fd:nothing"}).status_code == 400
         assert client.get("/api/copernicus/history",
-                          params={"layer": "x", "hours": 49}).status_code == 422
+                          params={"layer": "x", "hours": 24 * 14 + 1}).status_code == 422
         daily = client.get("/api/copernicus/history",
                            params={"layer": "copernicus:s3_olci_truecolour", "days": 2})
         assert daily.status_code == 200 and len(daily.json()["frames"]) == 2
@@ -1104,3 +1108,85 @@ class TestTwoDaysOverAnArea:
         one = copernicus.demo_tile({**params, "time": "2026-11-07T12:00:00Z"})
         two = copernicus.demo_tile({**params, "time": "2026-11-07T18:00:00Z"})
         assert one[:8] == b"\x89PNG\r\n\x1a\n" and one != two
+
+
+class TestLookingFurtherBack:
+    """"Look back at Meteosat by more than 48 hours": up to a fortnight,
+    thinned to fit, ending at any moment the service still holds."""
+
+    def entry(self, **extra):
+        return {"id": "mtg_fd:rgb_firetemperature", "newest": "2026-11-07T12:00:00Z",
+                "oldest": "2026-10-10T00:00:00Z", "step_minutes": 10, **extra}
+
+    @staticmethod
+    def gaps(frames):
+        times = [dt.datetime.fromisoformat(f["time"].replace("Z", "+00:00")) for f in frames]
+        return {b - a for a, b in zip(times, times[1:])}
+
+    def test_a_week_is_thinned_to_an_hour_and_still_ends_at_the_newest(self):
+        got = copernicus.history_frames(self.entry(), 168)
+        assert len(got) == 168 and self.gaps(got) == {dt.timedelta(hours=1)}
+        assert got[-1]["time"] == "2026-11-07T12:00:00Z"
+
+    def test_a_fortnight_fits_under_the_ceiling(self):
+        got = copernicus.history_frames(self.entry(), 336)
+        assert 150 < len(got) <= copernicus.MOST_HISTORY_FRAMES
+        assert len(self.gaps(got)) == 1
+
+    def test_two_days_is_still_every_frame(self):
+        assert self.gaps(copernicus.history_frames(self.entry(), 48)) == {dt.timedelta(minutes=10)}
+
+    def test_a_spacing_asked_for_is_kept_on_the_layers_grid(self):
+        got = copernicus.history_frames(self.entry(), 24, every=25)
+        assert self.gaps(got) == {dt.timedelta(minutes=30)}
+        assert copernicus.every_for(24, 10, 60) == 60
+        # A spacing that would come to too many frames is widened.
+        assert copernicus.every_for(336, 10, 10) * 300 >= 336 * 60
+
+    def test_it_can_end_at_an_earlier_moment(self):
+        got = copernicus.history_frames(self.entry(), 6, end="2026-11-01T09:07:00Z")
+        assert got[-1]["time"] == "2026-11-01T09:00:00Z"
+        assert len(got) == 36
+
+    def test_not_before_the_archive(self):
+        with pytest.raises(copernicus.CopernicusError, match="holds this product back"):
+            copernicus.history_frames(self.entry(), 6, end="2026-09-01T00:00:00Z")
+        # Ending just after it starts: cut to what is held.
+        got = copernicus.history_frames(self.entry(), 48, end="2026-10-10T06:00:00Z")
+        assert got[0]["time"] == "2026-10-10T00:00:00Z" and len(got) == 37
+
+    def test_days_can_end_earlier_too(self):
+        got = copernicus.history_days({"newest": "2026-11-07T10:00:00Z"}, 3, end="2026-11-02")
+        assert [f["at"] for f in got] == ["2026-10-31", "2026-11-01", "2026-11-02"]
+
+    def test_the_plan_says_what_it_covers(self):
+        demo = copernicus.demo()
+        week = copernicus.history(demo, "mtg_fd:rgb_firetemperature", 168)
+        assert week["span"] == "last 7 days" and week["every_minutes"] == 60
+        assert week["oldest"] and week["newest"]
+        newest = copernicus._when(week["newest"])
+        end = (newest - dt.timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        earlier = copernicus.history(demo, "mtg_fd:rgb_firetemperature", 24, end=end)
+        assert earlier["span"].startswith("24 hours to ") and earlier["span"].endswith("UTC")
+
+    def test_the_route_takes_an_end_and_a_spacing(self, monkeypatch):
+        from fastapi.testclient import TestClient
+        from backend import app as app_module, config
+        monkeypatch.setattr(config, "DEMO_MODE", True)
+        client = TestClient(app_module.app)
+        week = client.get("/api/copernicus/history",
+                          params={"layer": "mtg_fd:rgb_firetemperature", "hours": 168})
+        assert week.status_code == 200 and len(week.json()["frames"]) == 168
+        newest = copernicus._when(week.json()["newest"])
+        local = (newest - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M")
+        got = client.get("/api/copernicus/history",
+                         params={"layer": "mtg_fd:rgb_firetemperature", "hours": 12,
+                                 "end": local, "every": 30})
+        assert got.status_code == 200
+        assert got.json()["every_minutes"] == 30 and len(got.json()["frames"]) == 24
+        assert client.get("/api/copernicus/history",
+                          params={"layer": "mtg_fd:rgb_firetemperature",
+                                  "end": "not a time"}).status_code == 422
+        assert client.get("/api/copernicus/history",
+                          params={"layer": "mtg_fd:rgb_firetemperature",
+                                  "end": "2000-01-01T00:00"}).status_code == 400

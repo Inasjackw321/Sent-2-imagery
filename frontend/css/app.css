@@ -2452,3 +2452,53 @@ body.is-walled { overflow: hidden; }
   color: var(--ink-dim); }
 .gif-speed { display: flex; align-items: center; gap: 4px; cursor: pointer; }
 .gif-count { color: var(--ink-faint); }
+
+/* Area loop: how far back to look (loopperiod.js), and the live panel's Go to. */
+.loop-period { width: 430px; }
+.lp-label { margin: 10px 0 5px; font-size: 11px; font-weight: 600; color: var(--ink-dim);
+  text-transform: uppercase; letter-spacing: .04em; }
+.lp-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.lp-chip, .lp-nudge {
+  padding: 4px 9px; cursor: pointer; font: inherit; font-size: 12px; color: var(--ink-dim);
+  background: transparent; border: 1px solid var(--line); border-radius: 7px;
+}
+.lp-chip:hover, .lp-nudge:hover { color: var(--ink); border-color: #3a4a66; }
+.lp-chip.is-on { color: #fff1d6; background: rgba(255,138,59,.18); border-color: rgba(255,138,59,.6); }
+.lp-end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; margin: 6px 0; }
+.lp-end small { color: var(--ink-faint); }
+.lp-at, .lp-every {
+  padding: 4px 6px; font: inherit; font-size: 12px; color: var(--ink);
+  background: var(--bg-3); border: 1px solid var(--line); border-radius: 7px; color-scheme: dark;
+}
+.lp-at:disabled { opacity: .45; }
+.lp-held { margin-top: 10px; font-size: 11px; color: var(--ink-faint); }
+.lp-summary { margin: 6px 0 12px; padding: 7px 9px; border-radius: 7px; font-size: 12px;
+  color: #ffd9a3; background: rgba(255,183,77,.08); border: 1px solid rgba(255,183,77,.25);
+  font-variant-numeric: tabular-nums; }
+.lp-summary.is-bad { color: #ff9b9b; background: rgba(255,80,80,.08); border-color: rgba(255,80,80,.3); }
+.cop-goto { width: 340px; }
+.cop-goto .lp-chips { margin-bottom: 8px; }
+
+/* The loop bar: the controls in a row, and under them for a heat product a
+   strip charting the heat in every frame. */
+.loop-bar { flex-direction: column; align-items: stretch; gap: 5px; }
+.loop-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.loop-row > * { flex: none; }
+.loop-row .cop-rec { width: auto; padding: 0 9px; white-space: nowrap; }
+.loop-trace-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.loop-trace { flex: 1 1 auto; min-width: 120px; height: 26px; cursor: pointer;
+  border-radius: 4px; background: rgba(255,255,255,.03); }
+.loop-trace-said { flex: 0 1 auto; font-size: 10.5px; color: var(--ink-dim); max-width: 46%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 720px) {
+  .loop-trace-said { display: none; }
+}
+/* With the period, still and heat strip it no longer fits as one centred
+   line: it spans the map up to the column of buttons on the right, and the
+   controls wrap rather than slide under that column. */
+.loop-bar { left: 16px; right: 236px; transform: none; max-width: none; }
+.loop-row { flex-wrap: wrap; row-gap: 6px; }
+.loop-row .loop-scrub { flex: 1 1 160px; width: auto; }
+@media (max-width: 720px) {
+  .loop-bar { right: 16px; }
+}

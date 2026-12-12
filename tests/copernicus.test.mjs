@@ -19,7 +19,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { PRELOAD, areaSpan, clockLabel, dateLabel, frameIndex, framesPer, nextFrame,
+import { PRELOAD, areaSpan, jumpFrame, clockLabel, dateLabel, frameIndex, framesPer, nextFrame,
          pickLayer, productsShown, stepFrame, warmOrder, wmsOptions, wmsTime }
   from '../frontend/js/copernicus.js';
 
@@ -549,6 +549,24 @@ test('the layer is switched on as the map loads', () => {
 });
 
 test('every satellite offers an area loop, in hours or in days', () => {
-  assert.equal(areaSpan({ animates: true }), 'last 48 h');
-  assert.equal(areaSpan({ animates: false }), 'last 14 days');
+  assert.equal(areaSpan({ animates: true }), 'up to 14 days');
+  assert.equal(areaSpan({ animates: false }), 'up to 31 days');
+});
+
+test('Go to snaps a moment onto Meteosat\'s own frames, within what is held', () => {
+  const layer = { animates: true, step_minutes: 10, newest: '2026-12-10T12:00:00Z',
+    oldest: '2026-11-20T00:00:00Z' };
+  assert.deepEqual(jumpFrame(layer, '2026-12-03T09:07:00Z'),
+    { label: '09:00', at: '2026-12-03', time: '2026-12-03T09:00:00Z' });
+  assert.equal(jumpFrame(layer, '2027-01-01T00:00:00Z').time, '2026-12-10T12:00:00Z');
+  assert.equal(jumpFrame(layer, '2020-01-01T00:00:00Z').time, '2026-11-20T00:00:00Z');
+  assert.equal(jumpFrame(layer, 'nonsense'), null);
+  assert.equal(jumpFrame({}, '2026-12-03T09:07:00Z'), null);
+});
+
+test('Go to on a satellite that flies over is the whole day', () => {
+  const layer = { animates: false, newest: '2026-12-10T12:00:00Z' };
+  assert.equal(jumpFrame(layer, '2026-12-03T09:07:00Z').time,
+    '2026-12-03T00:00:00Z/2026-12-03T23:59:59Z');
+  assert.equal(jumpFrame(layer, '2026-12-03T09:07:00Z', true).time, '2026-12-03');
 });

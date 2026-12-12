@@ -17,7 +17,7 @@
 // once every five days; Sentinel-3 sees the whole planet every day; Meteosat
 // sees Europe every ten minutes, including at night.
 import { api } from './api.js';
-import { isHeat, loopOpen, startAreaLoop } from './arealoop.js';
+import { askAndStartAreaLoop, isHeat, loopOpen } from './arealoop.js';
 import { activeAt, paintMarks } from './incidents.js';
 import {
   FILM_H, FILM_W, boundsOf, drawTemplate, loadLand, placeOf,
@@ -49,6 +49,10 @@ let opacity = 0.8;
 // which is what "live" has to mean for a panel that reloads itself every
 // quarter of an hour.
 let frameAt = null;
+// A moment picked with "Go to…", further back than the frames on offer:
+// { layerId, frame } while one is showing, else null. Cleared by ⏭, by
+// play, and by picking another product.
+let jumpTo = null;
 // The loop: a timer id while it is playing, null while it is not.
 let playing = null;
 // Whether the whole catalogue is showing, rather than the handful of products
@@ -273,8 +277,112 @@ export function wmsTime(layer, at) {
   return frames[frameIndex(frames, at)].time;
 }
 
+/**
+ * The frame for a moment picked with "Go to…": snapped onto a staring
+ * layer's own grid of frames, or the whole day for one that flies over.
+ * Clamped to what the layer holds; null for nothing usable.
+ */
+export function jumpFrame(layer, iso, asDate = false) {
+  const newest = layer?.newest ? new Date(layer.newest) : null;
+  let when = new Date(iso);
+  if (!newest || Number.isNaN(newest.getTime()) || Number.isNaN(when.getTime())) return null;
+  const oldest = layer.oldest ? new Date(layer.oldest) : null;
+  if (when > newest) when = newest;
+  if (oldest && when < oldest) when = oldest;
+  if (!layer.animates) {
+    const day = when.toISOString().slice(0, 10);
+    return { label: day, at: day, time: asDate ? day : `${day}T00:00:00Z/${day}T23:59:59Z` };
+  }
+  const step = Math.max(1, layer.step_minutes ?? 10) * 60000;
+  let snapped = new Date(newest.getTime() - Math.ceil((newest - when) / step) * step);
+  if (oldest && snapped < oldest) snapped = new Date(snapped.getTime() + step);
+  const time = snapped.toISOString().replace('.000Z', 'Z');
+  return { label: time.slice(11, 16), at: time.slice(0, 10), time };
+}
+
+/** The jump that applies to the product showing, or null. */
+function jumped() {
+  return jumpTo && jumpTo.layerId === chosen?.layer?.id ? jumpTo.frame : null;
+}
+
 function timeParam() {
-  return wmsTime(chosen?.layer, frameAt);
+  return jumped()?.time ?? wmsTime(chosen?.layer, frameAt);
+}
+
+/** Show the product at another moment, back as far as it is held. */
+function goTo(iso) {
+  const layer = chosen?.layer;
+  if (!layer) return;
+  const asDate = Boolean(layer.time_as_date ?? chosen.family?.time_as_date);
+  const frame = jumpFrame(layer, iso, asDate);
+  if (!frame) return;
+  pause();
+  jumpTo = { layerId: layer.id, frame };
+  retime();
+  buildBar();
+}
+
+/**
+ * Step on from a moment picked with Go to, by the layer's own step; back to
+ * live on reaching the newest frame. False if no such moment is showing.
+ */
+function stepAway(by) {
+  const away = jumped();
+  const layer = chosen?.layer;
+  if (!away || !layer) return false;
+  const step = layer.animates ? (layer.step_minutes ?? 10) : 24 * 60;
+  const next = new Date(new Date(away.time.split('/')[0]).getTime() + by * step * 60000);
+  if (next >= new Date(layer.newest)) {
+    jumpTo = null;
+    frameAt = null;
+    retime();
+    buildBar();
+  } else {
+    goTo(next.toISOString());
+  }
+  return true;
+}
+
+/** The small "Go to…" box: a date and time, and steps back from now. */
+function askGoTo() {
+  const layer = chosen?.layer;
+  if (!layer) return;
+  document.querySelector('.cop-goto')?.remove();
+  const daily = !layer.animates;
+  const cut = daily ? 10 : 16;
+  const shown = jumped()?.time?.split('/')[0] ?? layer.newest;
+  const at = el('input', {
+    type: daily ? 'date' : 'datetime-local', class: 'lp-at',
+    value: shown ? new Date(shown).toISOString().slice(0, cut) : '',
+    max: layer.newest ? new Date(layer.newest).toISOString().slice(0, cut) : null,
+    min: layer.oldest ? new Date(layer.oldest).toISOString().slice(0, cut) : null,
+  });
+  const back = (days) => el('button', {
+    type: 'button', class: 'lp-chip',
+    onclick: () => {
+      const from = new Date(layer.newest).getTime() - days * 86400000;
+      at.value = new Date(from).toISOString().slice(0, cut);
+    },
+  }, `${days} d ago`);
+  const box = el('dialog', { class: 'gif-box cop-goto' },
+    el('form', { method: 'dialog' },
+      el('h3', {}, `Go to · ${shortName(layer)}`),
+      el('p', {}, layer.oldest
+        ? `Show the whole view at any moment back to ${new Date(layer.oldest).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })}. `
+          + '⏭ on the bar comes back to live.'
+        : 'Show the whole view at another moment. ⏭ on the bar comes back to live.'),
+      el('div', { class: 'lp-chips' }, back(1), back(2), back(3), back(7), back(14)),
+      el('div', { class: 'lp-end' }, at, daily ? null : el('small', {}, 'UTC')),
+      el('div', { class: 'row' },
+        el('button', { class: 'btn btn-ghost btn-sm', value: 'cancel', formnovalidate: true }, 'Cancel'),
+        el('button', { class: 'btn btn-primary btn-sm', value: 'ok' }, 'Go'))));
+  document.body.append(box);
+  box.addEventListener('close', () => {
+    const ok = box.returnValue === 'ok' && at.value;
+    box.remove();
+    if (ok) goTo(`${at.value.length === 10 ? `${at.value}T12:00` : at.value}:00Z`);
+  });
+  box.showModal();
 }
 
 /** Which of a family's products the panel lists.
@@ -358,13 +466,14 @@ function buildDock() {
           : `All ${held} products`)
         : null,
       // The chosen product's history over one place, played and saved as a
-      // video: Meteosat's last 48 hours, or a fly-over satellite's last two
-      // weeks of whole days.
+      // video: up to a fortnight of Meteosat, or a month of a fly-over
+      // satellite's whole days, ending now or at any time still held.
       chosen?.layer && pickArea
         ? el('button', {
           class: 'cop-area', id: 'copArea',
-          title: `Drag a box on the map: ${shortName(chosen.layer)} over it for the `
-            + `${areaSpan(chosen.layer)}, to play and save as a video`,
+          title: `Drag a box on the map, then choose how far back to look: `
+            + `${shortName(chosen.layer)} over it, ${areaSpan(chosen.layer)}, ending now or `
+            + 'earlier, to play and save as a video',
           onclick: askForArea,
         }, `⬚ Highlight an area · ${areaSpan(chosen.layer)}`)
         : null,
@@ -406,9 +515,10 @@ function buildBar() {
   bar.hidden = !enabled || frames.length < 2;
   if (bar.hidden) { pause(); return; }
 
-  const now = frames[frameIndex(frames, frameAt)];
+  const now = jumped() ?? frames[frameIndex(frames, frameAt)];
   const hop = (by) => () => {
     pause();
+    if (stepAway(by)) return;
     frameAt = stepFrame(frames, frameAt, by);
     retime();
     refreshBar();
@@ -438,9 +548,21 @@ function buildBar() {
     layer.animates ? dial(1, hop, true) : null,
     el('span', { class: 'cop-time', id: 'copTime' }, clockLabel(layer, now)),
     el('button', {
-      class: `cop-latest${frameAt == null ? ' is-on' : ''}`, id: 'copLatest',
+      class: `cop-latest${jumped() ? ' is-on' : ''}`, id: 'copGoTo',
+      title: 'Go to any date and time this product is still held for',
+      onclick: askGoTo,
+    }, '📅'),
+    el('button', {
+      class: `cop-latest${frameAt == null && !jumped() ? ' is-on' : ''}`, id: 'copLatest',
       title: 'The newest frame, and it stays the newest frame',
-      onclick: () => { pause(); frameAt = null; retime(); refreshBar(); },
+      onclick: () => {
+        pause();
+        const was = jumped();
+        jumpTo = null;
+        frameAt = null;
+        retime();
+        if (was) buildBar(); else refreshBar();
+      },
     }, '⏭'),
     // How much of the eight hours is in hand. Shown only while it is still
     // arriving: a bar that reads "48/48" forever is furniture.
@@ -492,12 +614,12 @@ function refreshBar() {
   const layer = chosen?.layer;
   const frames = layer?.frames ?? [];
   if (!frames.length) return;
-  const now = frames[frameIndex(frames, frameAt)];
+  const now = jumped() ?? frames[frameIndex(frames, frameAt)];
   const date = $('#copDate');
   const time = $('#copTime');
   if (date) date.textContent = dateLabel(now);
   if (time) time.textContent = clockLabel(layer, now);
-  $('#copLatest')?.classList.toggle('is-on', frameAt == null);
+  $('#copLatest')?.classList.toggle('is-on', frameAt == null && !jumped());
   const warmNode = $('#copWarm');
   if (warmNode) warmNode.textContent = warmSaid();
   const rec = $('#copRec');
@@ -813,6 +935,8 @@ function filmName(layer, frames) {
 function play() {
   const frames = chosen?.layer?.frames ?? [];
   if (playing || frames.length < 2) return;
+  // The loop is the recent hours: back from a Go to, to them.
+  if (jumped()) { jumpTo = null; buildBar(); }
   // Start from the oldest frame rather than from wherever the scrubber sits,
   // so pressing play always gives the whole loop instead of the tail of it.
   frameAt = 0;
@@ -910,6 +1034,7 @@ function onWheel(e) {
   // reader cannot mean by scrolling on a row of times.
   e.preventDefault();
   pause();
+  if (stepAway(e.deltaY > 0 ? -1 : 1)) return;
   frameAt = stepFrame(frames, frameAt, e.deltaY > 0 ? -1 : 1);
   retime();
   refreshBar();
@@ -932,7 +1057,7 @@ function shortName(layer) {
 
 /** What an area loop of this product covers. */
 export function areaSpan(layer) {
-  return layer?.animates ? 'last 48 h' : 'last 14 days';
+  return layer?.animates ? 'up to 14 days' : 'up to 31 days';
 }
 
 /** Arm the box tool; the box drawn becomes a loop of the chosen product's history. */
@@ -940,9 +1065,9 @@ function askForArea() {
   const layer = chosen?.layer;
   if (!layer || !pickArea) return;
   const armed = pickArea((bounds) => {
-    startAreaLoop({ layerId: layer.id, title: layer.title, bounds });
+    askAndStartAreaLoop({ layer, bounds });
   }, 'box');
-  if (armed) toast(`Drag a box over the area to fetch its ${areaSpan(layer)}.`);
+  if (armed) toast('Drag a box over the area, then choose how far back to look.');
 }
 
 function toggle() {
