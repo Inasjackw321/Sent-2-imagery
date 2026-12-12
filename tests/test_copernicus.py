@@ -876,6 +876,36 @@ class TestNotAskingFortyTimesOver:
         later = time.time() + copernicus.TILE_SULK_SECONDS + 1
         assert copernicus.sulking(later) == ""
 
+    def test_a_slow_whole_area_picture_is_not_an_outage(self, monkeypatch):
+        """Old frames of a long area loop come from EUMETSAT's archive and can
+        take longer than the timeout. That is the host answering slowly, not
+        the host gone: the rest of the loop must still be asked for."""
+        tries = []
+
+        def slow(*a, **kw):
+            tries.append(1)
+            raise copernicus.requests.ReadTimeout("Read timed out. (read timeout=30)")
+
+        monkeypatch.setattr(copernicus._session, "get", slow)
+        for n in range(8):
+            with pytest.raises(copernicus.CopernicusError, match="timed out"):
+                copernicus.tile({"layers": "x", "bbox": str(n), "width": "768", "height": "512"})
+        assert len(tries) == 8 and copernicus.sulking() == ""
+        # A map tile that hangs is still the outage it always was.
+        for n in range(copernicus.TILE_TRIP_AFTER):
+            with pytest.raises(copernicus.CopernicusError):
+                copernicus.tile({"layers": "x", "bbox": f"t{n}"})
+        assert copernicus.sulking()
+
+    def test_a_frame_it_has_no_picture_for_says_what_eumetsat_said(self, monkeypatch):
+        answer = self.Answer(kind="application/vnd.ogc.se_xml")
+        answer.text = ('<ServiceExceptionReport><ServiceException code="InvalidDimensionValue">'
+                       "\n  Time value out of range\n</ServiceException></ServiceExceptionReport>")
+        monkeypatch.setattr(copernicus._session, "get", lambda *a, **kw: answer)
+        with pytest.raises(copernicus.CopernicusError,
+                           match="rather than an image: Time value out of range"):
+            copernicus.tile({"layers": "x"})
+
     def test_the_sulk_is_short_enough_to_notice_a_recovery(self):
         """A satellite that publishes every ten minutes is unusable if a
         thirty-second outage costs a minute of refusals."""

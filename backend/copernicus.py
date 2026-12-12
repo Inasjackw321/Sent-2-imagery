@@ -50,6 +50,7 @@ to a day and a half.
 from __future__ import annotations
 
 import datetime as dt
+import re
 import time
 from typing import Any
 
@@ -1235,6 +1236,15 @@ def tile(asked: dict[str, str]) -> tuple[bytes, str, bool]:
         mine.set()
 
 
+def service_exception(xml: str) -> str:
+    """The message in a WMS ServiceException, short, or "" if there is none."""
+    found = re.search(r"<(?:\w+:)?ServiceException(?:\s[^>]*)?>(.*?)</(?:\w+:)?ServiceException>",
+                      xml or "", re.S)
+    if not found:
+        return ""
+    return " ".join(found.group(1).split())[:160]
+
+
 def timeout_for(params: dict[str, str]) -> int:
     """A tile's timeout, or a whole-area picture's longer one."""
     try:
@@ -1249,6 +1259,18 @@ def _fetch_tile(key: str, params: dict[str, str]) -> tuple[bytes, str, bool]:
     try:
         with _upstream:
             resp = _session.get(mtg.WMS, params=params, timeout=timeout_for(params))
+    except requests.ReadTimeout as exc:
+        if timeout_for(params) != AREA_TIMEOUT:
+            said = f"EUMETSAT View could not be reached: {reasons.why(exc)}"
+            _tile_trouble_was(said)
+            raise CopernicusError(said) from exc
+        # A whole-area picture: connected, and then slow to draw it. An old
+        # frame rendered from the archive can take longer than the timeout,
+        # and the host is answering, so this is not the outage the breaker is
+        # for. Counted as one, a few slow archive frames in a row made every
+        # other frame of a long area loop be refused for twenty seconds.
+        raise CopernicusError(
+            f"EUMETSAT View timed out drawing it: {reasons.why(exc)}") from exc
     except requests.RequestException as exc:
         said = f"EUMETSAT View could not be reached: {reasons.why(exc)}"
         _tile_trouble_was(said)
@@ -1259,7 +1281,10 @@ def _fetch_tile(key: str, params: dict[str, str]) -> tuple[bytes, str, bool]:
     kind = resp.headers.get("Content-Type", "image/png").split(";")[0].strip()
     if not kind.startswith("image/"):
         # A WMS answers an error as XML with a 200. Cached, that would be a
-        # broken tile held for twelve hours.
-        raise CopernicusError(f"EUMETSAT View sent {kind} rather than an image")
+        # broken tile held for twelve hours. What it says goes on, so a frame
+        # it has no picture for says so.
+        said = service_exception(getattr(resp, "text", "") or "")
+        raise CopernicusError(f"EUMETSAT View sent {kind} rather than an image"
+                              + (f": {said}" if said else ""))
     keep_tile(key, resp.content, kind)
     return resp.content, kind, False

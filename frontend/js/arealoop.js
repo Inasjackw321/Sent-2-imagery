@@ -24,8 +24,15 @@ import {
 } from './filmtemplate.js';
 
 // How many frames are asked for at once. Enough to keep the line busy, few
-// enough not to queue in front of the live layer's own tiles.
-export const AT_ONCE = 6;
+// enough not to queue in front of the live layer's own tiles -- and few
+// enough that EUMETSAT, drawing older frames from its archive, answers each
+// inside the timeout rather than all of them slowly.
+export const AT_ONCE = 4;
+
+// Frames that did not arrive are asked for again, this many more times,
+// fewer at once, after a pause (see retryWait).
+export const RETRY_ROUNDS = 3;
+export const RETRY_AT_ONCE = 2;
 
 // The picture's longest side, in pixels, and its shortest. Meteosat's fire
 // channels are a couple of kilometres a pixel, so a pixel per half-kilometre
@@ -90,6 +97,46 @@ export function fetchOrder(count) {
 export function progressSaid(done, missing, total) {
   const gap = missing ? ` · ${missing} not served` : '';
   return `${done + missing} of ${total}${gap}`;
+}
+
+/**
+ * Why a frame did not arrive, in a few plain words, from the status and the
+ * detail the proxy answered with.
+ */
+export function plainReason(status, detail = '') {
+  const d = String(detail ?? '');
+  if (/could not be reached|timed out|timeout/i.test(d) || status === 504) {
+    return 'EUMETSAT was too slow to answer';
+  }
+  if (/rather than an image|out of range|invalid.*time|no data/i.test(d)) {
+    return 'EUMETSAT has no picture for that time';
+  }
+  if (/answered (429|503)/.test(d) || status === 429) return 'EUMETSAT was busy';
+  if (/answered \d+/.test(d)) return `EUMETSAT refused (${d.match(/answered (\d+)/)[1]})`;
+  if (status === 0 || !status) return 'the connection dropped';
+  return `the app answered ${status}`;
+}
+
+/** The commonest reason among the frames that did not arrive, with how many. */
+export function missingSaid(frames) {
+  const counts = new Map();
+  for (const f of frames ?? []) {
+    if (f?.failed) counts.set(f.why ?? 'not served', (counts.get(f.why ?? 'not served') ?? 0) + 1);
+  }
+  if (!counts.size) return '';
+  const [why, n] = [...counts].sort((a, b) => b[1] - a[1])[0];
+  const total = [...counts.values()].reduce((a, b) => a + b, 0);
+  return `${total} not fetched${n === total ? ` — ${why}` : ` — mostly: ${why}`}`;
+}
+
+/**
+ * How long to wait before asking again. A slow or unreachable EUMETSAT makes
+ * this app refuse every frame for twenty seconds (copernicus.TILE_SULK_SECONDS),
+ * so asking sooner than that would only be refused again.
+ */
+export function retryWait(frames, round = 0) {
+  const slow = (frames ?? []).some((f) => f?.failed && /slow|dropped|busy/.test(f.why ?? ''));
+  return slow ? 21000 : 1500 * (round + 1);
 }
 
 /** The next frame to show that actually arrived, wrapping round. -1 if none has. */
@@ -557,18 +604,13 @@ export async function startAreaLoop({
   buildLoader();
   buildBar();
 
-  const order = fetchOrder(mine.frames.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < order.length && loop === mine) {
-      const i = order[next];
-      next += 1;
-      // eslint-disable-next-line no-await-in-loop
-      await fetchFrame(mine, i);
-    }
-  };
-  await Promise.all(Array.from({ length: AT_ONCE }, worker));
+  mine.fetching = true;
+  await fetchAll(mine, fetchOrder(mine.frames.length), AT_ONCE);
+  // Then again for whatever did not arrive: an archive frame EUMETSAT was
+  // slow to draw is usually there on a second ask.
+  await retryMissing(mine);
   if (loop !== mine) return;
+  mine.fetching = false;
   hideLoader();
   const held = mine.done;
   // Every frame arrived and every one is empty: say why, rather than leave a
@@ -578,10 +620,64 @@ export async function startAreaLoop({
     toast(emptySaid(mine.title, held, mine.daily), 'warn');
   } else {
     toast(`${held} of ${mine.frames.length} frames over your area`
-      + `${mine.missing ? ` — ${mine.missing} EUMETSAT did not serve` : ''}. `
-      + 'Press play, or save it as a video.', held ? 'ok' : 'err');
+      + `${mine.missing ? ` — ${missingSaid(mine.frames)}. ↻ on the bar asks again` : ''}. `
+      + 'Press play, or save it as a video.', held ? (mine.missing ? 'warn' : 'ok') : 'err');
   }
   buildBar();
+}
+
+/** Fetch these frames, `atOnce` at a time. */
+async function fetchAll(mine, order, atOnce) {
+  let next = 0;
+  const worker = async () => {
+    while (next < order.length && loop === mine) {
+      const i = order[next];
+      next += 1;
+      // eslint-disable-next-line no-await-in-loop
+      await fetchFrame(mine, i);
+    }
+  };
+  await Promise.all(Array.from({ length: atOnce }, worker));
+}
+
+/** Ask again for the frames that did not arrive, a few rounds, fewer at once. */
+async function retryMissing(mine, rounds = RETRY_ROUNDS) {
+  for (let round = 0; round < rounds && loop === mine; round += 1) {
+    const again = mine.frames.map((f, i) => (f.failed ? i : -1)).filter((i) => i >= 0);
+    if (!again.length) return;
+    const wait = retryWait(mine.frames, round);
+    mine.retrying = `Asking again for ${again.length} frame${again.length === 1 ? '' : 's'}`
+      + ` (${missingSaid(mine.frames).replace(/^\d+ not fetched — /, '')})`;
+    updateLoader();
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((done) => setTimeout(done, wait));
+    if (loop !== mine) return;
+    for (const i of again) {
+      mine.frames[i].failed = false;
+      mine.missing -= 1;
+    }
+    updateLoader();
+    // Newest first, as the first pass.
+    // eslint-disable-next-line no-await-in-loop
+    await fetchAll(mine, [...again].reverse(), RETRY_AT_ONCE);
+  }
+  mine.retrying = '';
+}
+
+/** The ↻ button: one more go at the frames still missing. */
+async function retryNow() {
+  if (!loop || loop.fetching || !loop.missing) return;
+  const mine = loop;
+  mine.fetching = true;
+  buildLoader();
+  refreshBar();
+  await retryMissing(mine, 1);
+  if (loop !== mine) return;
+  mine.fetching = false;
+  hideLoader();
+  toast(mine.missing ? `Still missing ${missingSaid(mine.frames)}.`
+    : 'Every frame is in hand now.', mine.missing ? 'warn' : 'ok');
+  refreshBar();
 }
 
 async function fetchFrame(mine, i) {
@@ -589,9 +685,14 @@ async function fetchFrame(mine, i) {
   try {
     const res = await fetch(frameUrl(mine.wms, mine.layerId, mine.box, mine.size, frame.time, mine.format),
       { signal: mine.abort.signal });
-    if (!res.ok) throw new Error(String(res.status));
+    if (!res.ok) {
+      const detail = (await res.json().catch(() => null))?.detail ?? '';
+      throw Object.assign(new Error(String(res.status)), { why: plainReason(res.status, detail) });
+    }
     const blob = await res.blob();
-    if (!blob.type.startsWith('image/')) throw new Error(blob.type);
+    if (!blob.type.startsWith('image/')) {
+      throw Object.assign(new Error(blob.type), { why: plainReason(200, 'rather than an image') });
+    }
     const raw = await picture(blob);
     const { hot, thermal, spots, drawn } = await heated(raw.img, mine.format, mine.pxPerKm);
     if (loop !== mine) {
@@ -611,6 +712,7 @@ async function fetchFrame(mine, i) {
   } catch (err) {
     if (err.name === 'AbortError' || loop !== mine) return;
     frame.failed = true;
+    frame.why = err.why ?? plainReason(0);
     mine.missing += 1;
   }
   updateLoader();
@@ -722,7 +824,8 @@ function updateLoader() {
   const count = document.querySelector('#loopCount');
   if (fill) fill.style.width = `${Math.round(((loop.done + loop.missing) / total) * 100)}%`;
   if (count && loop.frames.length) {
-    count.textContent = progressSaid(loop.done, loop.missing, loop.frames.length);
+    count.textContent = progressSaid(loop.done, loop.missing, loop.frames.length)
+      + (loop.retrying ? ` · ${loop.retrying}…` : '');
   }
 }
 
@@ -828,6 +931,9 @@ function buildBar() {
       onchange: (e) => setView(e.target.value),
     }, ...VIEWS.map(([value, label]) => el('option', { value, selected: value === loop.view }, label))),
     spots: el('span', { class: 'loop-spots' }),
+    retry: el('button', {
+      class: 'loop-heat loop-retry', onclick: () => retryNow(),
+    }),
     period: el('button', {
       class: 'loop-heat', title: 'Look further back, or at another time: choose the period again',
       onclick: () => repick(),
@@ -861,7 +967,7 @@ function buildBar() {
       el('span', { class: 'loop-tag', title: `${loop.title} · ${loop.span}` },
         tagSaid(loop.frames, loop.daily)),
       parts.play, parts.back, parts.scrub, parts.on, parts.when, parts.speed, parts.heat,
-      parts.spots, parts.period, parts.still, parts.rec,
+      parts.spots, parts.retry, parts.period, parts.still, parts.rec,
       el('button', { class: 'loop-x', title: 'Close the area loop (Esc)', onclick: closeLoop }, '✕')),
     charted ? el('div', { class: 'loop-trace-row' }, parts.trace, parts.traceSaid) : null);
   document.querySelector('.stage')?.append(bar);
@@ -991,6 +1097,10 @@ function refreshBar() {
   parts.heat.value = loop.view;
   parts.heat.disabled = filming;
   parts.period.disabled = filming;
+  parts.retry.hidden = !loop.missing;
+  parts.retry.disabled = Boolean(loop.fetching) || filming;
+  parts.retry.textContent = `↻ ${loop.missing} missing`;
+  parts.retry.title = `${missingSaid(loop.frames)}. Ask EUMETSAT for them again.`;
   parts.still.disabled = !loop.frames[at]?.img || filming;
   drawTrace();
   const spots = loop.frames[at]?.spots;

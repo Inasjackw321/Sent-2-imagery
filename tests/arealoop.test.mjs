@@ -356,3 +356,34 @@ test('keys: space plays, arrows step, shift steps ten, Esc closes', () => {
   assert.equal(keyAction('Escape'), 'close');
   assert.equal(keyAction('q'), null);
 });
+
+import {
+  RETRY_ROUNDS, missingSaid, plainReason, retryWait,
+} from '../frontend/js/arealoop.js';
+
+test('why a frame did not arrive, in plain words', () => {
+  assert.equal(plainReason(502, 'EUMETSAT View timed out drawing it: read timed out'),
+    'EUMETSAT was too slow to answer');
+  assert.equal(plainReason(502, 'EUMETSAT View could not be reached: refused'),
+    'EUMETSAT was too slow to answer');
+  assert.equal(plainReason(502, 'EUMETSAT View sent text/xml rather than an image: Time value out of range'),
+    'EUMETSAT has no picture for that time');
+  assert.equal(plainReason(502, 'EUMETSAT View answered 503'), 'EUMETSAT was busy');
+  assert.equal(plainReason(502, 'EUMETSAT View answered 404'), 'EUMETSAT refused (404)');
+  assert.equal(plainReason(0), 'the connection dropped');
+});
+
+test('the missing frames are counted with their commonest reason', () => {
+  const slow = 'EUMETSAT was too slow to answer';
+  const frames = [{ failed: true, why: slow }, { failed: true, why: slow },
+    { failed: true, why: 'EUMETSAT was busy' }, { img: {} }];
+  assert.equal(missingSaid(frames), '3 not fetched — mostly: EUMETSAT was too slow to answer');
+  assert.equal(missingSaid([{ failed: true, why: slow }]), `1 not fetched — ${slow}`);
+  assert.equal(missingSaid([{ img: {} }]), '');
+});
+
+test('after a slow EUMETSAT it waits out the app\'s twenty-second pause before asking again', () => {
+  assert.ok(retryWait([{ failed: true, why: 'EUMETSAT was too slow to answer' }]) > 20000);
+  assert.ok(retryWait([{ failed: true, why: 'EUMETSAT has no picture for that time' }]) < 5000);
+  assert.ok(RETRY_ROUNDS >= 2);
+});
