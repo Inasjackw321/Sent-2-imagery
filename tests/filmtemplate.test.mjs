@@ -76,3 +76,38 @@ test('the note gives the hours the frames really cover', () => {
   assert.equal(spanHours(frames), 48);
   assert.equal(spanHours([]), 0);
 });
+
+import {
+  MINI_TILES, localView, regionView, tileUrl, tileZoom, tilesFor,
+} from '../frontend/js/filmtemplate.js';
+
+test('the basemap minimap is close in: the area a fifth of it, at least a degree', () => {
+  const area = { west: 20.3, south: 44.4, east: 21.2, north: 44.95 };
+  const view = localView(area, 328 / 230);
+  const across = view.x1 - view.x0;
+  assert.ok(across >= 4.5 && across <= 6, 'about five times the area, either way');
+  const tiny = localView({ west: 20, south: 44, east: 20.01, north: 44.01 }, 1.4);
+  assert.ok(view.x1 - view.x0 > tiny.x1 - tiny.x0 && tiny.x1 - tiny.x0 >= 1);
+  assert.ok(regionView(area, 1.4).x1 - regionView(area, 1.4).x0 === 40);
+});
+
+test('the tiles cover the view at a zoom that draws it full size', () => {
+  const view = localView({ west: 20.3, south: 44.4, east: 21.2, north: 44.95 }, 328 / 230);
+  const z = tileZoom(view, 328);
+  assert.ok((256 * 2 ** z * (view.x1 - view.x0)) / 360 >= 328, 'at least full size');
+  assert.ok((256 * 2 ** (z - 1) * (view.x1 - view.x0)) / 360 < 328, 'and no finer than needed');
+  const tiles = tilesFor(view, z);
+  assert.ok(tiles.length >= 1 && tiles.length <= 16);
+  // Together they cover the view.
+  assert.ok(Math.min(...tiles.map((t) => t.x0)) <= view.x0);
+  assert.ok(Math.max(...tiles.map((t) => t.x1)) >= view.x1);
+  assert.ok(Math.min(...tiles.map((t) => t.y0)) <= view.y0);
+  assert.ok(Math.max(...tiles.map((t) => t.y1)) >= view.y1);
+  assert.equal(tileUrl(MINI_TILES, { z: 7, x: 71, y: 46 }).slice(-9), 'tile/7/46/71'.slice(-9));
+});
+
+test('tiles wrap round the date line', () => {
+  const tiles = tilesFor({ x0: 175, x1: 185, y0: 0, y1: 5 }, 3);
+  assert.ok(tiles.every((t) => t.x >= 0 && t.x < 8));
+  assert.ok(tiles.some((t) => t.x === 0) && tiles.some((t) => t.x === 7));
+});

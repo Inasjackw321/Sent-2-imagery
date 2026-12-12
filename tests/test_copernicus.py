@@ -1220,3 +1220,41 @@ class TestLookingFurtherBack:
         assert client.get("/api/copernicus/history",
                           params={"layer": "mtg_fd:rgb_firetemperature",
                                   "end": "2000-01-01T00:00"}).status_code == 400
+
+
+class TestMinimapTiles:
+    """The video minimap's basemap, fetched through this app so the canvas a
+    video is drawn on stays readable."""
+
+    class Answer:
+        def __init__(self, code=200, kind="image/png", body=b"\x89PNG tile"):
+            self.status_code, self.content = code, body
+            self.ok = code < 400
+            self.headers = {"Content-Type": kind}
+
+    def client(self):
+        from fastapi.testclient import TestClient
+        from backend import app as app_module
+        return TestClient(app_module.app), app_module
+
+    def test_one_fixed_service_and_whole_numbers_only(self, monkeypatch):
+        client, app_module = self.client()
+        asked = []
+        monkeypatch.setattr(app_module.requests, "get",
+                            lambda url, **kw: asked.append(url) or self.Answer())
+        app_module._minimap_tiles.clear()
+        got = client.get("/api/minimap/tile/7/46/71")
+        assert got.status_code == 200 and got.content == b"\x89PNG tile"
+        assert asked == [app_module.MINIMAP_TILES.format(z=7, y=46, x=71)]
+        assert asked[0].startswith("https://server.arcgisonline.com/")
+        client.get("/api/minimap/tile/7/46/71")
+        assert len(asked) == 1, "held once fetched"
+        assert client.get("/api/minimap/tile/3/9/2").status_code == 404
+        assert client.get("/api/minimap/tile/x/1/1").status_code == 422
+
+    def test_a_refusal_is_an_error_not_a_tile(self, monkeypatch):
+        client, app_module = self.client()
+        app_module._minimap_tiles.clear()
+        monkeypatch.setattr(app_module.requests, "get",
+                            lambda url, **kw: self.Answer(403, "text/html"))
+        assert client.get("/api/minimap/tile/5/10/12").status_code == 502

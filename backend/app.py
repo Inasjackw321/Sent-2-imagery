@@ -774,6 +774,38 @@ def copernicus_tile(request: Request) -> Response:
     })
 
 
+# The video minimap's basemap, through this app: same-origin, so the canvas a
+# video is drawn on stays readable even where a browser will not read Esri's
+# own tiles across origins. One fixed service -- the map's dark canvas -- and
+# whole numbers only, so this fetches nothing else.
+MINIMAP_TILES = ("https://server.arcgisonline.com/ArcGIS/rest/services"
+                 "/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}")
+_minimap_tiles: dict[tuple[int, int, int], bytes] = {}
+
+
+@app.get("/api/minimap/tile/{z}/{y}/{x}")
+def minimap_tile(z: int, y: int, x: int) -> Response:
+    if not (0 <= z <= 16 and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        raise HTTPException(404, "no such tile")
+    key = (z, y, x)
+    body = _minimap_tiles.get(key)
+    if body is None:
+        try:
+            resp = requests.get(MINIMAP_TILES.format(z=z, y=y, x=x), timeout=10,
+                                headers={"User-Agent": config.USER_AGENT})
+        except requests.RequestException as exc:
+            raise _fail(Exception(f"Esri basemap could not be reached: {type(exc).__name__}"))
+        kind = resp.headers.get("Content-Type", "")
+        if not resp.ok or not kind.startswith("image/"):
+            raise _fail(Exception(f"Esri basemap answered {resp.status_code}"))
+        body = resp.content
+        if len(_minimap_tiles) > 2000:
+            _minimap_tiles.clear()
+        _minimap_tiles[key] = body
+    return Response(content=body, media_type="image/png" if body[:4] == b"\x89PNG" else "image/jpeg",
+                    headers={"Cache-Control": "public, max-age=604800"})
+
+
 @app.get("/api/gibs/wms")
 def gibs_tile(request: Request) -> Response:
     """One NASA GIBS tile, through this app for the same two reasons as

@@ -5,9 +5,13 @@
 // right with the product, the date and time of this frame, where it falls in
 // the whole span, and a minimap showing where on Earth it was taken.
 //
-// The minimap is drawn from Natural Earth's land outlines, shipped with the
-// app -- not from the basemap, whose tiles come from another server and would
-// taint the canvas the video is recorded from. Land only, no national
+// The minimap is the app's own dark basemap around the area -- rivers, roads,
+// towns' streets, the same backdrop as the map on screen -- close enough to
+// recognise the place, with a small locator in its corner showing where in
+// the world that is. The tiles are fetched with CORS, which Esri allows, so
+// the canvas the video is drawn on stays readable. If they cannot be had
+// (offline, refused) it falls back to Natural Earth's land outlines, shipped
+// with the app, as it always used to be. Land only there, no national
 // borders: a minimap is for finding the place, and a border on it would be a
 // claim this app makes nowhere else.
 
@@ -28,6 +32,16 @@ const LAND = '#2c3a33';
 const COAST = '#4a5d52';
 
 const FONT = 'system-ui, -apple-system, Segoe UI, sans-serif';
+
+// The basemap the minimap is drawn from: the map's own default, Esri's dark
+// canvas, with no place names on it (see tiles.js on why none).
+export const MINI_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services'
+  + '/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+export const MINI_CREDIT = 'Map: Esri, HERE, Garmin, © OpenStreetMap';
+// The same tiles through this app, for when Esri's own cannot be read.
+export const MINI_TILES_HERE = '/api/minimap/tile/{z}/{y}/{x}';
+const TILE_PX = 256;
+const TILE_WAIT_MS = 8000;
 
 // ── Pure geometry, tested in Node ──────────────────────────────
 
@@ -64,6 +78,66 @@ export function minimapView({ west, south, east, north }, aspect) {
   wide = Math.max(wide, tall * aspect);
   tall = wide / aspect;
   return { x0: cx - wide / 2, x1: cx + wide / 2, y0: cy - tall / 2, y1: cy + tall / 2 };
+}
+
+/**
+ * The basemap minimap's view: close in, so the ground around the area can be
+ * recognised -- the area about a fifth of the width, and never less than a
+ * degree across. In Mercator units, shaped to the minimap.
+ */
+export function localView({ west, south, east, north }, aspect) {
+  const cx = (west + east) / 2;
+  const cy = (mercY(south) + mercY(north)) / 2;
+  let wide = Math.max(1, (east - west) * 5);
+  let tall = Math.max(wide / aspect, (mercY(north) - mercY(south)) * 5);
+  // A whole-world view still fits once.
+  wide = Math.min(Math.max(wide, tall * aspect), 340);
+  tall = wide / aspect;
+  return { x0: cx - wide / 2, x1: cx + wide / 2, y0: cy - tall / 2, y1: cy + tall / 2 };
+}
+
+/** The locator's view: a wide region around the place, about 40 degrees across. */
+export function regionView({ west, south, east, north }, aspect) {
+  const cx = (west + east) / 2;
+  const cy = (mercY(south) + mercY(north)) / 2;
+  const wide = 40;
+  const tall = wide / aspect;
+  return { x0: cx - wide / 2, x1: cx + wide / 2, y0: cy - tall / 2, y1: cy + tall / 2 };
+}
+
+/** The tile zoom that draws `view` at least `widthPx` pixels wide. */
+export function tileZoom(view, widthPx) {
+  const z = Math.ceil(Math.log2((widthPx * 360) / ((view.x1 - view.x0) * TILE_PX)));
+  return Math.max(1, Math.min(16, z));
+}
+
+/**
+ * The tiles covering `view` at zoom `z`, each with the part of the view it
+ * covers (in the view's Mercator units). Columns wrap round the date line.
+ */
+export function tilesFor(view, z) {
+  const n = 2 ** z;
+  const size = 360 / n;
+  const out = [];
+  const col0 = Math.floor((view.x0 + 180) / size);
+  const col1 = Math.floor((view.x1 + 180 - 1e-9) / size);
+  const row0 = Math.max(0, Math.floor((180 - view.y1) / size));
+  const row1 = Math.min(n - 1, Math.floor((180 - view.y0 - 1e-9) / size));
+  for (let row = row0; row <= row1; row += 1) {
+    for (let col = col0; col <= col1; col += 1) {
+      out.push({
+        z, x: ((col % n) + n) % n, y: row,
+        x0: col * size - 180, x1: (col + 1) * size - 180,
+        y1: 180 - row * size, y0: 180 - (row + 1) * size,
+      });
+    }
+  }
+  return out;
+}
+
+/** One tile's address. */
+export function tileUrl(template, { z, x, y }) {
+  return template.replace('{z}', z).replace('{x}', x).replace('{y}', y);
 }
 
 /** A longitude and latitude to a point in a rectangle showing `view`. */
@@ -130,6 +204,65 @@ export async function placeOf(latLngBounds) {
   }
 }
 
+// ── The basemap behind the minimap, fetched once per video ─────
+
+function tileImage(url) {
+  return new Promise((done) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timer = setTimeout(() => { img.src = ''; done(null); }, TILE_WAIT_MS);
+    img.onload = () => { clearTimeout(timer); done(img); };
+    img.onerror = () => { clearTimeout(timer); done(null); };
+    img.src = url;
+  });
+}
+
+/**
+ * The minimap's backdrop for an area: a canvas of the basemap around it, and
+ * the view it shows. Null if the tiles cannot be had -- or would leave the
+ * video's canvas unreadable -- in which case the land outlines are drawn.
+ */
+export async function loadBackdrop(bounds, { template = null } = {}) {
+  if (!bounds || typeof document === 'undefined') return null;
+  if (!template) {
+    return (await loadBackdrop(bounds, { template: MINI_TILES }))
+      ?? loadBackdrop(bounds, { template: MINI_TILES_HERE });
+  }
+  const { minimap: rect } = layout(1, 1);
+  const view = localView(bounds, rect.w / rect.h);
+  const z = tileZoom(view, rect.w);
+  const tiles = tilesFor(view, z);
+  if (!tiles.length || tiles.length > 40) return null;
+  const images = await Promise.all(tiles.map((t) => tileImage(tileUrl(template, t))));
+  const got = images.filter(Boolean).length;
+  if (got < tiles.length * 0.6) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = rect.w;
+  canvas.height = rect.h;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = SEA;
+  ctx.fillRect(0, 0, rect.w, rect.h);
+  const box = { x: 0, y: 0, w: rect.w, h: rect.h };
+  // Darkened as the map darkens it (.tiles-dark), so the two look alike.
+  ctx.filter = 'brightness(.6) contrast(1.25) saturate(.9)';
+  tiles.forEach((t, i) => {
+    if (!images[i]) return;
+    const a = { x: ((t.x0 - view.x0) / (view.x1 - view.x0)) * box.w,
+      y: ((view.y1 - t.y1) / (view.y1 - view.y0)) * box.h };
+    const b = { x: ((t.x1 - view.x0) / (view.x1 - view.x0)) * box.w,
+      y: ((view.y1 - t.y0) / (view.y1 - view.y0)) * box.h };
+    // Half a pixel of overlap, so no hairline seams show between tiles.
+    ctx.drawImage(images[i], a.x - 0.25, a.y - 0.25, b.x - a.x + 0.5, b.y - a.y + 0.5);
+  });
+  ctx.filter = 'none';
+  try {
+    ctx.getImageData(0, 0, 1, 1);    // throws if a tile tainted it
+  } catch {
+    return null;
+  }
+  return { canvas, view };
+}
+
 // ── The land, fetched once ─────────────────────────────────────
 
 let land = null;
@@ -178,12 +311,8 @@ function wrap(ctx, said, width, most) {
   return lines;
 }
 
-function drawMinimap(ctx, rect, bounds, rings) {
-  const view = minimapView(bounds, rect.w / rect.h);
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(rect.x, rect.y, rect.w, rect.h);
-  ctx.clip();
+/** Natural Earth's land, filled, over the sea, in `rect` showing `view`. */
+function drawLand(ctx, rect, view, rings) {
   ctx.fillStyle = SEA;
   ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
   ctx.fillStyle = LAND;
@@ -199,6 +328,42 @@ function drawMinimap(ctx, rect, bounds, rings) {
     ctx.fill();
     ctx.stroke();
   }
+}
+
+/** A small map of the wider region in the minimap's corner, the place dotted. */
+function drawLocator(ctx, rect, bounds, rings) {
+  const w = Math.round(rect.w * 0.3);
+  const h = Math.round(w * 0.7);
+  const box = { x: rect.x + rect.w - w - 6, y: rect.y + 6, w, h };
+  const view = regionView(bounds, w / h);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(box.x, box.y, box.w, box.h);
+  ctx.clip();
+  drawLand(ctx, box, view, rings);
+  const at = toMinimap(view, box, (bounds.west + bounds.east) / 2,
+    (bounds.south + bounds.north) / 2);
+  ctx.fillStyle = ACCENT;
+  ctx.strokeStyle = '#0b0e13';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(at.x, at.y, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(233,238,247,.35)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(box.x + 0.5, box.y + 0.5, box.w - 1, box.h - 1);
+}
+
+function drawMinimap(ctx, rect, bounds, rings, backdrop = null) {
+  const view = backdrop?.view ?? minimapView(bounds, rect.w / rect.h);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.w, rect.h);
+  ctx.clip();
+  if (backdrop) ctx.drawImage(backdrop.canvas, rect.x, rect.y, rect.w, rect.h);
+  else drawLand(ctx, rect, view, rings);
   // The area, never smaller than a few pixels, with a crosshair to find it.
   const a = toMinimap(view, rect, bounds.west, bounds.north);
   const b = toMinimap(view, rect, bounds.east, bounds.south);
@@ -218,6 +383,19 @@ function drawMinimap(ctx, rect, bounds, rings) {
   ctx.strokeStyle = ACCENT;
   ctx.lineWidth = 2;
   ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
+  if (backdrop) {
+    // Close in, the basemap alone cannot say which country this is.
+    if (rings.length) drawLocator(ctx, rect, bounds, rings);
+    ctx.font = `400 9px ${FONT}`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(11,14,19,.6)';
+    const said = MINI_CREDIT;
+    const tw = ctx.measureText(said).width;
+    ctx.fillRect(rect.x + rect.w - tw - 8, rect.y + rect.h - 13, tw + 8, 13);
+    ctx.fillStyle = DIM;
+    ctx.fillText(said, rect.x + rect.w - 4, rect.y + rect.h - 3);
+  }
   ctx.restore();
   ctx.strokeStyle = '#263043';
   ctx.lineWidth = 1;
@@ -235,9 +413,12 @@ function drawMinimap(ctx, rect, bounds, rings) {
  *   where      a place name for it, if one is known
  *   note       a line under the title, e.g. "Heat contrast on"
  *   credit     the data credit
+ *   rings      Natural Earth's land (loadLand)
+ *   backdrop   the basemap around the area (loadBackdrop), or null for land only
  */
 export function drawTemplate(ctx, {
   picture, title, frames, index, bounds, where = '', note = '', credit = '', rings = [],
+  backdrop = null,
 }) {
   const width = picture.naturalWidth || picture.width;
   const height = picture.naturalHeight || picture.height;
@@ -294,7 +475,7 @@ export function drawTemplate(ctx, {
   // Where.
   const m = at.minimap;
   if (bounds) {
-    drawMinimap(ctx, m, bounds, rings);
+    drawMinimap(ctx, m, bounds, rings, backdrop);
     const lat = (bounds.south + bounds.north) / 2;
     const lon = (bounds.west + bounds.east) / 2;
     ctx.font = `600 14px ${FONT}`;

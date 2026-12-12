@@ -20,7 +20,7 @@ import { choosePeriod } from './loopperiod.js';
 import { el, savePicture, toast } from './ui.js';
 import { openVideoEditor } from './videoeditor.js';
 import {
-  FILM_H, FILM_W, boundsOf, drawTemplate, loadLand, placeOf,
+  FILM_H, FILM_W, boundsOf, drawTemplate, loadBackdrop, loadLand, placeOf,
 } from './filmtemplate.js';
 
 // How many frames are asked for at once. Enough to keep the line busy, few
@@ -1234,15 +1234,16 @@ async function film() {
   const ctx = canvas.getContext('2d');
   mine.filming = { stop: false };
   refreshBar();
-  const [rings, where] = await Promise.all([loadLand(), placeOf(mine.bounds)]);
   const bounds = boundsOf(mine.bounds);
+  const [rings, where, backdrop] = await Promise.all(
+    [loadLand(), placeOf(mine.bounds), loadBackdrop(bounds)]);
   // Every frame drawn once, exactly, and kept as a still: the editor then
   // trims, crops and encodes them -- nothing is recorded in real time.
   const stills = [];
   for (const [index, frame] of held.entries()) {
     if (mine.filming.stop || loop !== mine) break;
     drawTemplate(ctx, {
-      picture: frame.img, title: mine.title, frames: held, index, bounds, where, rings,
+      picture: frame.img, title: mine.title, frames: held, index, bounds, where, rings, backdrop,
       note: `${mine.daily ? `${held.length} days` : `${spanHours(held)} h`} over the highlighted area`
         + (mine.view === 'thermal' ? ' · thermal view, hot spots ringed'
           : mine.view === 'contrast' ? ' · heat contrast on' : ''),

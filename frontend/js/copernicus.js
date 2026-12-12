@@ -20,7 +20,7 @@ import { api } from './api.js';
 import { askAndStartAreaLoop, isHeat, loopOpen } from './arealoop.js';
 import { activeAt, paintMarks } from './incidents.js';
 import {
-  FILM_H, FILM_W, boundsOf, drawTemplate, loadLand, placeOf,
+  FILM_H, FILM_W, boundsOf, drawTemplate, loadBackdrop, loadLand, placeOf,
 } from './filmtemplate.js';
 import { $, debounce, el, savePicture, toast } from './ui.js';
 import { openVideoEditor } from './videoeditor.js';
@@ -834,9 +834,11 @@ async function startFilm() {
   canvas.width = FILM_W;
   canvas.height = FILM_H;
   const ctx = canvas.getContext('2d');
-  const [rings, where] = await Promise.all([loadLand(), placeOf(map.getBounds())]);
+  const viewed = boundsOf(map.getBounds());
+  const [rings, where, backdrop] = await Promise.all(
+    [loadLand(), placeOf(map.getBounds()), loadBackdrop(viewed)]);
   const template = {
-    title: layer.title, frames, bounds: boundsOf(map.getBounds()), where, rings,
+    title: layer.title, frames, bounds: viewed, where, rings, backdrop,
     note: `${chosen.family.short} · the view on screen`, credit: creditFor(chosen) ?? '',
   };
   filming = { stop: false, made: 0, of: frames.length };
