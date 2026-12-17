@@ -1013,7 +1013,9 @@ _tile_streak = 0
 # one image of up to 768 pixels a side, which is a dozen tiles' work in one
 # request. Twelve seconds was timing those out ("Read timed out") on a busy
 # afternoon.
-AREA_TIMEOUT = 30
+# Old frames come from EUMETSAT's archive and are drawn on demand: given
+# longer than a fresh one before they count as slow.
+AREA_TIMEOUT = 45
 AREA_PIXELS = 512 * 512
 
 # How many requests may be with EUMETSAT at once, from this app.

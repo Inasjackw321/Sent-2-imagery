@@ -103,17 +103,23 @@ export function progressSaid(done, missing, total) {
  * Why a frame did not arrive, in a few plain words, from the status and the
  * detail the proxy answered with.
  */
+export const SLOW = 'EUMETSAT was too slow to answer';
+export const UNREACHABLE = 'EUMETSAT could not be reached';
+export const BUSY = 'EUMETSAT was busy';
+export const DROPPED = 'the connection dropped';
+
 export function plainReason(status, detail = '') {
   const d = String(detail ?? '');
-  if (/could not be reached|timed out|timeout/i.test(d) || status === 504) {
-    return 'EUMETSAT was too slow to answer';
-  }
+  // The app's own pause after a run of failures says "could not be reached"
+  // too: the whole loop waits that out rather than burning frames on it.
+  if (/could not be reached/i.test(d)) return UNREACHABLE;
+  if (/timed out|timeout/i.test(d) || status === 504) return SLOW;
   if (/rather than an image|out of range|invalid.*time|no data|blank/i.test(d)) {
     return NO_PICTURE;
   }
-  if (/answered (429|503)/.test(d) || status === 429) return 'EUMETSAT was busy';
+  if (/answered (429|503)/.test(d) || status === 429) return BUSY;
   if (/answered \d+/.test(d)) return `EUMETSAT refused (${d.match(/answered (\d+)/)[1]})`;
-  if (status === 0 || !status) return 'the connection dropped';
+  if (status === 0 || !status) return DROPPED;
   return `the app answered ${status}`;
 }
 
@@ -203,8 +209,34 @@ export function missingSaid(frames) {
  * so asking sooner than that would only be refused again.
  */
 export function retryWait(frames, round = 0) {
-  const slow = (frames ?? []).some((f) => f?.failed && /slow|dropped|busy/.test(f.why ?? ''));
+  const slow = (frames ?? []).some((f) => f?.failed && transient(f.why));
   return slow ? 21000 : 1500 * (round + 1);
+}
+
+/** Whether a failure is EUMETSAT having a bad moment, worth waiting out. */
+export function transient(why) {
+  return [SLOW, UNREACHABLE, BUSY, DROPPED].includes(why);
+}
+
+// How many times one frame is asked for, waiting a little longer each time,
+// before it is counted as missing. Unreachable waits out the app's own
+// twenty-second pause (copernicus.TILE_SULK_SECONDS), and the whole loop
+// waits with it: every other frame asked for in that time would only be
+// refused too.
+export const INLINE_TRIES = 3;
+export function backoffMs(attempt, why) {
+  if (why === UNREACHABLE) return 21000;
+  return [3000, 8000, 15000][Math.min(attempt, 2)];
+}
+
+// After this many frames in a row arrive, one more is asked for at once
+// again, back up to the most. A failure takes one away.
+export const RECOVER_AFTER = 8;
+
+/** Lanes after an outcome: one fewer on trouble, one more after a good run. */
+export function lanesAfter(lanes, most, ok, run) {
+  if (!ok) return Math.max(1, lanes - 1);
+  return run >= RECOVER_AFTER ? Math.min(most, lanes + 1) : lanes;
 }
 
 /** The next frame to show that actually arrived, wrapping round. -1 if none has. */
@@ -701,17 +733,44 @@ export async function startAreaLoop({
 }
 
 /** Fetch these frames, `atOnce` at a time. */
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/**
+ * Fetch these frames, up to `atOnce` at a time -- fewer while EUMETSAT is
+ * struggling (see lanesAfter): a worker above the current number of lanes
+ * waits its turn instead of adding to the pile.
+ */
 async function fetchAll(mine, order, atOnce) {
   let next = 0;
-  const worker = async () => {
+  mine.most = atOnce;
+  mine.lanes = Math.min(mine.lanes || atOnce, atOnce);
+  mine.run = 0;
+  const worker = async (lane) => {
     while (next < order.length && loop === mine) {
+      if (lane >= mine.lanes) {
+        // eslint-disable-next-line no-await-in-loop
+        await sleep(400);
+        continue;
+      }
       const i = order[next];
       next += 1;
       // eslint-disable-next-line no-await-in-loop
       await fetchFrame(mine, i);
     }
   };
-  await Promise.all(Array.from({ length: atOnce }, worker));
+  await Promise.all(Array.from({ length: atOnce }, (_, lane) => worker(lane)));
+}
+
+/** Wait while the whole loop is holding off EUMETSAT, saying so. */
+async function waitHold(mine) {
+  while (loop === mine && Date.now() < (mine.holdUntil ?? 0)) {
+    const left = Math.ceil((mine.holdUntil - Date.now()) / 1000);
+    mine.holding = `${UNREACHABLE} — carrying on in ${left} s`;
+    updateLoader();
+    // eslint-disable-next-line no-await-in-loop
+    await sleep(Math.min(1000, mine.holdUntil - Date.now()));
+  }
+  if (mine.holding) { mine.holding = ''; updateLoader(); }
 }
 
 /** Ask again for the frames that did not arrive, a few rounds, fewer at once. */
@@ -761,47 +820,83 @@ async function retryNow() {
   refreshBar();
 }
 
+/**
+ * One frame: asked for, and asked again a few times if EUMETSAT is having a
+ * bad moment, before it is counted as missing.
+ */
 async function fetchFrame(mine, i) {
   const frame = mine.frames[i];
-  try {
-    const res = await fetch(frameUrl(mine.wms, mine.layerId, mine.box, mine.size, frame.time, mine.format),
-      { signal: mine.abort.signal });
-    if (!res.ok) {
-      const detail = (await res.json().catch(() => null))?.detail ?? '';
-      throw Object.assign(new Error(String(res.status)), { why: plainReason(res.status, detail) });
+  for (let attempt = 0; loop === mine; attempt += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await waitHold(mine);
+    if (loop !== mine) return;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await attemptFrame(mine, i);
+      mine.run = (mine.run ?? 0) + 1;
+      mine.lanes = lanesAfter(mine.lanes, mine.most ?? AT_ONCE, true, mine.run);
+      if (mine.run >= RECOVER_AFTER) mine.run = 0;
+      break;
+    } catch (err) {
+      if (err.name === 'AbortError' || loop !== mine) return;
+      const why = err.why ?? plainReason(0);
+      if (transient(why)) {
+        mine.run = 0;
+        mine.lanes = lanesAfter(mine.lanes, mine.most ?? AT_ONCE, false, 0);
+      }
+      if (transient(why) && attempt < INLINE_TRIES) {
+        const wait = backoffMs(attempt, why);
+        if (why === UNREACHABLE) {
+          mine.holdUntil = Math.max(mine.holdUntil ?? 0, Date.now() + wait);
+        } else {
+          // eslint-disable-next-line no-await-in-loop
+          await sleep(wait);
+        }
+        continue;
+      }
+      frame.failed = true;
+      frame.why = why;
+      mine.missing += 1;
+      break;
     }
-    const blob = await res.blob();
-    if (!blob.type.startsWith('image/')) {
-      throw Object.assign(new Error(blob.type), { why: plainReason(200, 'rather than an image') });
-    }
-    const raw = await picture(blob);
-    const { hot, thermal, spots, drawn, blank } = await heated(raw.img, mine.format, mine.pxPerKm);
-    if (blank) {
-      URL.revokeObjectURL(raw.url);
-      throw Object.assign(new Error('blank'), { why: NO_PICTURE });
-    }
-    if (loop !== mine) {
-      for (const copy of [raw, hot, thermal]) if (copy) URL.revokeObjectURL(copy.url);
-      return;
-    }
-    frame.raw = raw;
-    frame.hot = hot ?? raw;
-    frame.thermal = thermal ?? raw;
-    frame.spots = spots;
-    frame.drawn = drawn;
-    Object.assign(frame, copyFor(frame, mine.view));
-    mine.done += 1;
-    // The newest frame in hand goes on the map as it arrives, until somebody
-    // plays, steps or scrubs -- after which the picture is theirs to choose.
-    if (!mine.touched && i > mine.at) show(i);
-  } catch (err) {
-    if (err.name === 'AbortError' || loop !== mine) return;
-    frame.failed = true;
-    frame.why = err.why ?? plainReason(0);
-    mine.missing += 1;
   }
   updateLoader();
   refreshBar();
+}
+
+/** One ask for one frame. Throws, with a plain reason, if it does not arrive. */
+async function attemptFrame(mine, i) {
+  const frame = mine.frames[i];
+  const res = await fetch(frameUrl(mine.wms, mine.layerId, mine.box, mine.size, frame.time, mine.format),
+    { signal: mine.abort.signal });
+  if (!res.ok) {
+    const detail = (await res.json().catch(() => null))?.detail ?? '';
+    throw Object.assign(new Error(String(res.status)), { why: plainReason(res.status, detail) });
+  }
+  const blob = await res.blob();
+  if (!blob.type.startsWith('image/')) {
+    throw Object.assign(new Error(blob.type), { why: plainReason(200, 'rather than an image') });
+  }
+  const raw = await picture(blob);
+  const { hot, thermal, spots, drawn, blank } = await heated(raw.img, mine.format, mine.pxPerKm);
+  if (blank) {
+    URL.revokeObjectURL(raw.url);
+    throw Object.assign(new Error('blank'), { why: NO_PICTURE });
+  }
+  if (loop !== mine) {
+    for (const copy of [raw, hot, thermal]) if (copy) URL.revokeObjectURL(copy.url);
+    return;
+  }
+  frame.raw = raw;
+  frame.hot = hot ?? raw;
+  frame.thermal = thermal ?? raw;
+  frame.spots = spots;
+  frame.drawn = drawn;
+  Object.assign(frame, copyFor(frame, mine.view));
+  mine.done += 1;
+  // The newest frame in hand goes on the map as it arrives, until somebody
+  // plays, steps or scrubs -- after which the picture is theirs to choose.
+  if (!mine.touched && i > mine.at) show(i);
 }
 
 async function picture(blob) {
@@ -911,7 +1006,10 @@ function updateLoader() {
   const count = document.querySelector('#loopCount');
   if (fill) fill.style.width = `${Math.round(((loop.done + loop.missing) / total) * 100)}%`;
   if (count && loop.frames.length) {
+    const why = loop.missing ? missingSaid(loop.frames).replace(/^\d+ not fetched — /, '') : '';
     count.textContent = progressSaid(loop.done, loop.missing, loop.frames.length)
+      + (why && !loop.retrying ? ` (${why})` : '')
+      + (loop.holding ? ` · ${loop.holding}` : '')
       + (loop.retrying ? ` · ${loop.retrying}…` : '');
   }
 }

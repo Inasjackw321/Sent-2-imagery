@@ -365,7 +365,7 @@ test('why a frame did not arrive, in plain words', () => {
   assert.equal(plainReason(502, 'EUMETSAT View timed out drawing it: read timed out'),
     'EUMETSAT was too slow to answer');
   assert.equal(plainReason(502, 'EUMETSAT View could not be reached: refused'),
-    'EUMETSAT was too slow to answer');
+    'EUMETSAT could not be reached');
   assert.equal(plainReason(502, 'EUMETSAT View sent text/xml rather than an image: Time value out of range'),
     'EUMETSAT has no picture for that time');
   assert.equal(plainReason(502, 'EUMETSAT View answered 503'), 'EUMETSAT was busy');
@@ -431,4 +431,27 @@ test('the strip tells a frame with no heat from one that never arrived', () => {
   assert.equal(stripSaid(frames[0]), '10 Dec 12:00 UTC · no hot spots');
   assert.equal(stripSaid(frames[2]), `10 Dec 14:00 UTC · not fetched: ${NO_PICTURE}`);
   assert.match(stripSaid({ ...frames[1], slot: '2026-12-10T13:10:00Z' }), /nearest frame EUMETSAT has/);
+});
+
+import {
+  BUSY, INLINE_TRIES, RECOVER_AFTER, SLOW, UNREACHABLE, backoffMs, lanesAfter, transient,
+} from '../frontend/js/arealoop.js';
+
+test('a bad moment at EUMETSAT is waited out; a missing picture is not', () => {
+  assert.ok(transient(SLOW) && transient(UNREACHABLE) && transient(BUSY));
+  assert.ok(!transient('EUMETSAT has no picture for that time'));
+  assert.ok(INLINE_TRIES >= 2);
+});
+
+test('it waits longer each time, and waits out the app\'s pause when unreachable', () => {
+  assert.ok(backoffMs(0, SLOW) < backoffMs(1, SLOW) && backoffMs(1, SLOW) < backoffMs(2, SLOW));
+  assert.ok(backoffMs(0, UNREACHABLE) > 20000);
+});
+
+test('fewer at once on trouble, back up after a good run', () => {
+  assert.equal(lanesAfter(4, 4, false, 0), 3);
+  assert.equal(lanesAfter(1, 4, false, 0), 1);
+  assert.equal(lanesAfter(2, 4, true, RECOVER_AFTER - 1), 2);
+  assert.equal(lanesAfter(2, 4, true, RECOVER_AFTER), 3);
+  assert.equal(lanesAfter(4, 4, true, RECOVER_AFTER), 4);
 });
