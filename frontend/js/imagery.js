@@ -36,7 +36,16 @@ let satShown = 'sentinel-2';             // which one the next render is of
 // this size however big the render is. Saving uses the full thing.
 const PREVIEW_MAX = 1600;
 
+// The radar speckle filter's levels, by the number sent (see despeckle.py).
+export const SPECKLE_LEVELS = ['off', 'Lee', 'Refined Lee', 'Strong'];
+
 const ENHANCE_SPECS = [
+  // Radar's grain, taken out the way radar processors do it: smooth where
+  // the ground is smooth, edges, buildings and ships left sharp. Light,
+  // so it is no use on an optical picture.
+  { key: 'speckle', label: 'Speckle filter', min: 0, max: 3, step: 1, value: 0,
+    radarOnly: true,
+    format: (v) => SPECKLE_LEVELS[Math.round(v)] ?? 'off' },
   // Haze and white balance are corrections to light. Radar is not light, so
   // these two are left out of its panel rather than left in doing nothing.
   { key: 'haze_removal', label: 'Haze removal', min: 0, max: 1, step: 0.05, value: 0,
@@ -81,11 +90,13 @@ const ENHANCE_PRESETS = {
     Hazy_day: { haze_removal: 1, adaptive_contrast: 2, white_balance: 0.6, sharpen: 0.3 },
     Natural: { haze_removal: 0.5, white_balance: 0.35 },
   },
+  // Radar's grain is taken out by the speckle filter rather than by
+  // Denoise, which is a median: it rounds every edge and rubs ships out.
   radar: {
     Off: {},
-    Smooth: { denoise: 0.55, adaptive_contrast: 1.2 },
-    Balanced: { denoise: 0.35, adaptive_contrast: 1.8, sharpen: 0.3 },
-    Detail: { denoise: 0.15, adaptive_contrast: 2.5, sharpen: 0.6 },
+    Smooth: { speckle: 3, adaptive_contrast: 1.2 },
+    Balanced: { speckle: 2, adaptive_contrast: 1.6, sharpen: 0.25 },
+    Detail: { speckle: 1, adaptive_contrast: 2.2, sharpen: 0.45 },
   },
 };
 
@@ -528,7 +539,7 @@ function buildRenderSliders() {
 }
 
 function buildEnhanceControls() {
-  const specs = ENHANCE_SPECS.filter((s) => !isRadar() || !s.opticalOnly);
+  const specs = ENHANCE_SPECS.filter((s) => (isRadar() ? !s.opticalOnly : !s.radarOnly));
   enhanceControls = sliderBank($('#enhanceSliders'), specs, sync);
 
   const host = $('#enhancePresets');

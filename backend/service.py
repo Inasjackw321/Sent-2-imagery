@@ -10,7 +10,8 @@ from collections import OrderedDict
 
 import numpy as np
 
-from . import activefire, composite, config, enhance, neural, raster, sar, sr4rs, stac, superres
+from . import (activefire, composite, config, despeckle, enhance, neural, raster, sar, sr4rs,
+               stac, superres)
 from .geo import (Grid, circle_to_polygon, geodesic_area_km2, geometry_bounds,
                   normalise_aoi)
 
@@ -392,9 +393,23 @@ def change_pair(scenes: list[dict], geometry, grid, req: dict):
             band, (older, newer))
 
 
+# Radar indices that ARE the speckle's spread, or a streak's excess over its
+# surroundings: smoothing first would measure the filter, not the ground.
+SPECKLE_KEEPS = frozenset({"radar_texture", "rfi"})
+
+
 def _enhance_bands(bands: dict, req: dict, applied: list[str],
-                   optical: bool = True) -> dict:
+                   optical: bool = True, ground_res_m: float = 10.0,
+                   passes: int = 1, keep_speckle: bool = False) -> dict:
     """Corrections that belong in reflectance, before any stretch."""
+    # Radar's speckle, filtered where it belongs: in power, before the
+    # stretch, with the filter told how many looks the picture already has.
+    level = despeckle.level_of(req.get("speckle"))
+    if not optical and level != "off" and not keep_speckle:
+        enl = despeckle.enl_for(ground_res_m, passes)
+        bands = despeckle.despeckle(bands, level, enl)
+        applied.append(f"speckle filter: {despeckle.LABELS[level]}")
+
     # Haze is an atmospheric effect on light. Radar goes straight through the
     # atmosphere, so subtracting a dark object from a decibel figure would not
     # be removing anything -- it would just be moving the numbers.
@@ -563,7 +578,10 @@ def render(req: dict) -> dict:
 
     # The fire tests read reflectance as measured, before any enhancement.
     measured = bands
-    bands = _enhance_bands(bands, req, applied, optical=sat["kind"] == "optical")
+    bands = _enhance_bands(
+        bands, req, applied, optical=sat["kind"] == "optical",
+        ground_res_m=grid.ground_res_m, passes=len(scenes),
+        keep_speckle=mode == "index" and index_name in SPECKLE_KEEPS)
 
     legend = None
     stats = None
