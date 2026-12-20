@@ -190,6 +190,52 @@ def _stamp(when: dt.datetime) -> str:
         microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+# Every instant each layer's catalogue entry lists, over the last month, by
+# layer name. Kept here rather than sent to the page -- a month of ten-minute
+# frames is four thousand of them per product -- for the area loop, which
+# asks only for frames that exist instead of a regular grid that may run
+# through gaps in the archive.
+HELD: dict[str, tuple[dt.datetime, ...]] = {}
+HELD_DAYS = 31
+
+
+def _stamp_of(piece: str) -> dt.datetime | None:
+    try:
+        when = dt.datetime.fromisoformat(piece.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)
+
+
+def instants(extent: str, since: dt.datetime) -> tuple[dt.datetime, ...]:
+    """Every instant a WMS time dimension holds from `since` on, sorted.
+
+    A list names each one. An interval with a period stands for every step
+    from its start to its end, and is expanded. An interval with no period
+    stands for a continuum and names nothing -- so nothing is added for it.
+    """
+    out: set[dt.datetime] = set()
+    for part in (extent or "").replace("\n", "").split(","):
+        bits = [b.strip() for b in part.strip().split("/")]
+        if not bits or not bits[0]:
+            continue
+        if len(bits) == 1:
+            when = _stamp_of(bits[0])
+            if when is not None and when >= since:
+                out.add(when)
+            continue
+        start, end = _stamp_of(bits[0]), _stamp_of(bits[1])
+        step = period_of(part) if len(bits) >= 3 else None
+        if start is None or end is None or not step:
+            continue
+        first = start if start >= since else start + step * -(-(since - start) // step)
+        when = first
+        while when <= end and len(out) < 20000:
+            out.add(when)
+            when += step
+    return tuple(sorted(out))
+
+
 def _entry(node: ET.Element, name: str,
            title: str) -> tuple[dt.datetime | None, dict[str, Any]]:
     default = None
@@ -200,6 +246,8 @@ def _entry(node: ET.Element, name: str,
         default = dim.get("default")
         extent = (dim.text or "").strip()
     newest = newest_time(extent) or newest_time(default or "")
+    if newest is not None and extent:
+        HELD[name] = instants(extent, newest - dt.timedelta(days=HELD_DAYS))
     return newest, {
         "id": name,
         "title": title,

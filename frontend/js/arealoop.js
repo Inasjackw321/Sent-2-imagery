@@ -1210,7 +1210,11 @@ function drawTrace() {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(Math.min(width - 2, loop.at * each + each / 2 - 1), 0, 2, height);
   }
-  loop.bar.traceSaid.textContent = heatSaid(loop.frames);
+  // Why frames are missing, first: the toast that said so is long gone.
+  const missing = loop.fetching ? '' : missingSaid(loop.frames);
+  loop.bar.traceSaid.textContent = [missing, heatSaid(loop.frames)].filter(Boolean).join(' · ');
+  loop.bar.traceSaid.classList.toggle('is-missing', Boolean(missing));
+  loop.bar.traceSaid.title = loop.bar.traceSaid.textContent;
 }
 
 /** Choose the period again over the same box, and fetch it. */

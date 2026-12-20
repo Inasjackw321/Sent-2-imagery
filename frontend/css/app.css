@@ -2502,3 +2502,4 @@ body.is-walled { overflow: hidden; }
 @media (max-width: 720px) {
   .loop-bar { right: 16px; }
 }
+.loop-trace-said.is-missing { color: #8fd8f7; }

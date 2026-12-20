@@ -1258,3 +1258,72 @@ class TestMinimapTiles:
         monkeypatch.setattr(app_module.requests, "get",
                             lambda url, **kw: self.Answer(403, "text/html"))
         assert client.get("/api/minimap/tile/5/10/12").status_code == 502
+
+
+class TestOnlyFramesThatExist:
+    """The area loop asks for the instants EUMETSAT lists, not a regular grid
+    that runs straight through every gap in its archive."""
+
+    NEWEST = dt.datetime(2026, 12, 19, 12, 0, tzinfo=dt.timezone.utc)
+
+    def listed(self, gaps=(), late=()):
+        """Two days of ten-minute frames, less some, some stamped late."""
+        out = []
+        for n in range(2 * 144):
+            when = self.NEWEST - dt.timedelta(minutes=10 * n)
+            if any(a <= when < b for a, b in gaps):
+                continue
+            if when in late:
+                when += dt.timedelta(minutes=2)
+            out.append(when)
+        return tuple(sorted(out))
+
+    def entry(self, monkeypatch, listed):
+        monkeypatch.setitem(copernicus.mtg.HELD, "mtg_fd:test", listed)
+        return {"id": "mtg_fd:test", "newest": copernicus.mtg._stamp(listed[-1]),
+                "step_minutes": 10}
+
+    def test_a_gap_in_the_archive_is_left_out_not_asked_for(self, monkeypatch):
+        hole = (self.NEWEST - dt.timedelta(hours=10), self.NEWEST - dt.timedelta(hours=6))
+        entry = self.entry(monkeypatch, self.listed(gaps=[hole]))
+        got = copernicus.history_frames(entry, 48)
+        times = {f["time"] for f in got}
+        assert len(got) == 288 - 24
+        assert not any(hole[0] <= copernicus._when(t) < hole[1] for t in times)
+        assert got[-1]["time"] == "2026-12-19T12:00:00Z"
+
+    def test_a_frame_stamped_late_is_the_one_asked_for(self, monkeypatch):
+        late = self.NEWEST - dt.timedelta(hours=3)
+        entry = self.entry(monkeypatch, self.listed(late=[late]))
+        times = {f["time"] for f in copernicus.history_frames(entry, 24)}
+        assert "2026-12-19T09:02:00Z" in times and "2026-12-19T09:00:00Z" not in times
+
+    def test_a_thinned_loop_takes_one_held_frame_per_slot(self, monkeypatch):
+        entry = self.entry(monkeypatch, self.listed())
+        got = copernicus.history_frames(entry, 48, every=60)
+        assert len(got) == 48
+        gaps = {copernicus._when(b["time"]) - copernicus._when(a["time"])
+                for a, b in zip(got, got[1:])}
+        assert gaps == {dt.timedelta(hours=1)}
+
+    def test_it_can_still_end_earlier(self, monkeypatch):
+        entry = self.entry(monkeypatch, self.listed())
+        got = copernicus.history_frames(entry, 6, end="2026-12-18T20:05:00Z")
+        assert got[-1]["time"] == "2026-12-18T20:00:00Z" and len(got) == 36
+
+    def test_a_list_from_an_older_catalogue_is_not_used(self, monkeypatch):
+        listed = self.listed()
+        monkeypatch.setitem(copernicus.mtg.HELD, "mtg_fd:test", listed[:-6])
+        entry = {"id": "mtg_fd:test", "newest": "2026-12-19T12:00:00Z", "step_minutes": 10}
+        got = copernicus.history_frames(entry, 2)
+        assert got[-1]["time"] == "2026-12-19T12:00:00Z" and len(got) == 12
+
+    def test_the_catalogue_lists_its_instants(self):
+        since = dt.datetime(2026, 12, 19, 0, 0, tzinfo=dt.timezone.utc)
+        listed = copernicus.mtg.instants(
+            "2026-12-18T23:50:00Z,2026-12-19T00:00:00Z,2026-12-19T00:12:00Z", since)
+        assert [w.strftime("%H:%M") for w in listed] == ["00:00", "00:12"]
+        expanded = copernicus.mtg.instants(
+            "2026-12-18T00:00:00Z/2026-12-19T01:00:00Z/PT10M", since)
+        assert len(expanded) == 7 and expanded[0] == since
+        assert copernicus.mtg.instants("2026-12-18T00:00:00Z/2026-12-19T01:00:00Z", since) == ()
