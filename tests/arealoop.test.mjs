@@ -455,3 +455,14 @@ test('fewer at once on trouble, back up after a good run', () => {
   assert.equal(lanesAfter(2, 4, true, RECOVER_AFTER), 3);
   assert.equal(lanesAfter(4, 4, true, RECOVER_AFTER), 4);
 });
+
+import { WINDOW_AFTER, windowAround } from '../frontend/js/arealoop.js';
+
+test('a frame can be asked for as a window around its moment', () => {
+  assert.equal(windowAround('2026-12-28T07:00:00Z', 10),
+    '2026-12-28T06:55:00Z/2026-12-28T07:04:59Z');
+  assert.equal(windowAround('2026-12-28T00:00:00Z/2026-12-28T23:59:59Z', 10), null);
+  assert.equal(windowAround('nonsense', 10), null);
+  assert.equal(windowAround('2026-12-28T07:00:00Z', 0), null);
+  assert.ok(WINDOW_AFTER >= 2 && WINDOW_AFTER <= 10);
+});

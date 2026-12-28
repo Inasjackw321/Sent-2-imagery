@@ -169,6 +169,27 @@ export function substituteTime(slot, base, every, tries) {
 }
 
 /**
+ * A frame asked for as a short window of time rather than one exact moment:
+ * from half a slot before it to just under half a slot after. EUMETSAT
+ * answers an exact moment only if a frame is stamped at exactly that
+ * second; a frame stamped a little off the ten-minute grid, or one whose
+ * record is a start and an end, is found by a window and missed by an
+ * instant. Its own frames for a day are asked for this way already.
+ */
+export function windowAround(slot, minutes) {
+  if (!slot || slot.includes('/') || !(minutes > 0)) return null;
+  const at = new Date(slot).getTime();
+  if (Number.isNaN(at)) return null;
+  const half = (minutes * 60000) / 2;
+  const iso = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
+  return `${iso(at - half)}/${iso(at + half - 1000)}`;
+}
+
+// After this many frames in a row that EUMETSAT had no picture for at their
+// exact moment, the rest of the loop is asked for in windows straight away.
+export const WINDOW_AFTER = 4;
+
+/**
  * Each frame's state, for the strip: 'heat' (hot spots), 'none' (in hand,
  * no hot spots), 'missing' (did not arrive) or 'waiting' (not asked yet).
  */
@@ -792,9 +813,14 @@ async function retryMissing(mine, rounds = RETRY_ROUNDS) {
       frame.tries = (frame.tries ?? 0) + 1;
       // A gap in the archive: ask for the nearest frame it has in the same
       // slot. Anything else: the same moment again.
-      const alt = frame.why === NO_PICTURE
-        ? substituteTime(frame.slot ?? frame.time, mine.base, mine.every, frame.tries - 1) : null;
-      frame.time = alt ?? frame.slot ?? frame.time;
+      const slot = frame.slot ?? frame.time;
+      // No picture at that moment: a window around it, then (in a thinned
+      // loop) the neighbouring frames in the same slot, each as a window.
+      const near = frame.why === NO_PICTURE && frame.tries > 1
+        ? substituteTime(slot, mine.base, mine.every, frame.tries - 2) : null;
+      frame.time = near ?? slot;
+      frame.ask = frame.why === NO_PICTURE && !mine.daily
+        ? windowAround(frame.time, mine.base) : null;
     }
     updateLoader();
     // Newest first, as the first pass.
@@ -833,6 +859,7 @@ async function fetchFrame(mine, i) {
     try {
       // eslint-disable-next-line no-await-in-loop
       await attemptFrame(mine, i);
+      mine.blankRun = 0;
       mine.run = (mine.run ?? 0) + 1;
       mine.lanes = lanesAfter(mine.lanes, mine.most ?? AT_ONCE, true, mine.run);
       if (mine.run >= RECOVER_AFTER) mine.run = 0;
@@ -843,6 +870,17 @@ async function fetchFrame(mine, i) {
       if (transient(why)) {
         mine.run = 0;
         mine.lanes = lanesAfter(mine.lanes, mine.most ?? AT_ONCE, false, 0);
+      }
+      // A run of frames with no picture at their exact moment: the moments
+      // are off EUMETSAT's own stamps, so ask in windows from here on.
+      if (why === NO_PICTURE && !mine.daily) {
+        mine.blankRun = (mine.blankRun ?? 0) + 1;
+        if (mine.blankRun >= WINDOW_AFTER) mine.windows = true;
+        const around = windowAround(frame.time, mine.base || 10);
+        if (around && frame.asked !== around) {
+          frame.ask = around;
+          continue;
+        }
       }
       if (transient(why) && attempt < INLINE_TRIES) {
         const wait = backoffMs(attempt, why);
@@ -867,7 +905,11 @@ async function fetchFrame(mine, i) {
 /** One ask for one frame. Throws, with a plain reason, if it does not arrive. */
 async function attemptFrame(mine, i) {
   const frame = mine.frames[i];
-  const res = await fetch(frameUrl(mine.wms, mine.layerId, mine.box, mine.size, frame.time, mine.format),
+  const ask = frame.ask
+    ?? (mine.windows && !mine.daily ? windowAround(frame.time, mine.base || 10) : null)
+    ?? frame.time;
+  frame.asked = ask;
+  const res = await fetch(frameUrl(mine.wms, mine.layerId, mine.box, mine.size, ask, mine.format),
     { signal: mine.abort.signal });
   if (!res.ok) {
     const detail = (await res.json().catch(() => null))?.detail ?? '';

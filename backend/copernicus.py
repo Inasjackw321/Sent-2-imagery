@@ -669,10 +669,9 @@ def history_frames(entry: dict[str, Any], hours: float,
     at the oldest the service says it holds: a frame from before that is a
     refusal waiting to happen, so it is not asked for.
 
-    Where the catalogue lists the instants it holds (mtg.HELD), the frames
-    are chosen from those: a regular grid runs straight through any gap in
-    the archive, and every frame in a gap is a request that fails however
-    often it is asked. See held_frames.
+    A frame EUMETSAT will not serve at its exact moment is asked for again
+    as a short window around it (arealoop.js, windowAround), which finds a
+    frame stamped off this grid.
     """
     newest = entry.get("newest")
     if not newest:
@@ -693,11 +692,6 @@ def history_frames(entry: dict[str, Any], hours: float,
             last -= step * -(-(last - want) // step)
     hours = min(max(float(hours), 0.0), MOST_HISTORY_HOURS)
     gap = dt.timedelta(minutes=every_for(hours, base, every))
-    listed = mtg.HELD.get(entry.get("id") or "")
-    # Only the list from the same catalogue as this entry: one from an
-    # older reading would be missing the newest frames.
-    if listed and len(listed) > 1 and listed[-1] == _when(newest):
-        return held_frames(listed, _when(end) if end else _when(newest), hours, gap, step)
     # Two days at ten minutes is 288 frames: the newest and the 287 before it.
     count = int(dt.timedelta(hours=hours) / gap)
     if start is not None:
@@ -710,31 +704,6 @@ def history_frames(entry: dict[str, Any], hours: float,
 def _frame(when: dt.datetime) -> dict[str, str]:
     return {"label": when.strftime("%H:%M"), "at": when.date().isoformat(),
             "time": mtg._stamp(when)}
-
-
-def held_frames(listed: tuple[dt.datetime, ...], end: dt.datetime, hours: float,
-                gap: dt.timedelta, step: dt.timedelta) -> list[dict[str, str]]:
-    """The frames of a loop, chosen from the instants the service lists.
-
-    Back from the last one at or before `end`, keeping one at least `gap`
-    after the one kept before it (less half a step, so a frame stamped a
-    minute late still counts), for `hours`. A gap in the archive is simply
-    not in the loop, rather than a run of requests that can only fail.
-    """
-    window = dt.timedelta(hours=hours)
-    slack = step / 2
-    kept: list[dt.datetime] = []
-    for when in reversed(listed):
-        if when > end:
-            continue
-        if not kept:
-            kept.append(when)
-            continue
-        if kept[0] - when >= window - slack or len(kept) >= MOST_HISTORY_FRAMES:
-            break
-        if kept[-1] - when >= gap - slack:
-            kept.append(when)
-    return [_frame(when) for when in reversed(kept)]
 
 
 # For a satellite that flies over once a day, the area loop is days instead:
@@ -872,7 +841,9 @@ def demo_tile(asked: dict[str, str]) -> bytes:
     except ValueError:
         x0, y0, x1, y1 = -2e7, -2e7, 2e7, 2e7
     try:
-        when = dt.datetime.fromisoformat(params.get("time", "").replace("Z", "+00:00"))
+        # A window of time is drawn as its start.
+        when = dt.datetime.fromisoformat(
+            params.get("time", "").split("/")[0].replace("Z", "+00:00"))
         phase = (when.timestamp() / 600) % 288 / 288
     except ValueError:
         phase = 0.0
