@@ -355,11 +355,11 @@ FIRE_FAMILY: dict[str, Any] = {
     "spans_days": False,
     "about": "Every product here that detects fire. Meteosat's Fire "
              "Temperature shows heat every ten minutes, day and night — the "
-             "first to see a fire start. VIIRS (375 m) and MODIS (1 km) are "
+             "first to see a fire start — over Europe and Africa; GOES does "
+             "the same over the Americas. VIIRS (375 m) and MODIS (1 km) are "
              "NASA's fire detections, a few passes a day between them. "
              "Sentinel-3's fire radiative power is daily at 1 km. Use "
-             "Highlight an area to play any of them back: the last 48 hours "
-             "of Meteosat, or 14 days of the others.",
+             "Highlight an area to play any of them back, up to 14 days.",
     "words": (),
 }
 
@@ -386,12 +386,21 @@ def is_fire(entry: dict[str, Any]) -> bool:
     return any(word in low for word in FIRE_WORDS)
 
 
+GOES_WORDS = ("goes-east", "goes_east", "goes-west", "goes_west", "goes east", "goes west")
+
+
 def fire_rank(entry: dict[str, Any]) -> int:
     low = f"{entry.get('id', '')} {entry.get('title', '')}".lower()
+    # GOES's fire temperature, straight after Meteosat's: the same picture
+    # for the other side of the world. Checked first, because its name has
+    # the same words as Meteosat's.
+    if any(w in low for w in GOES_WORDS):
+        return 1
     for at, (_, words) in enumerate(FIRE_ORDER):
+        at = at if at == 0 else at + 1
         if any(w in low for w in words):
             return at
-    return len(FIRE_ORDER)
+    return len(FIRE_ORDER) + 1
 
 
 def fire_title(entry: dict[str, Any], source: dict[str, Any]) -> str:
@@ -399,6 +408,9 @@ def fire_title(entry: dict[str, Any], source: dict[str, Any]) -> str:
     if entry.get("short"):
         return entry["short"]
     low = f"{entry.get('id', '')} {entry.get('title', '')}".lower()
+    if entry.get("family") == "goes" or any(w in low for w in GOES_WORDS):
+        return entry.get("title") if str(entry.get("title", "")).startswith("GOES") \
+            else "GOES Fire Temperature · 10 min"
     if any(w in low for w in FIRE_ORDER[0][1]):
         gen = "MSG" if ("msg" in low or "seviri" in low) else "MTG"
         return f"Meteosat {gen} Fire Temperature · 10 min"

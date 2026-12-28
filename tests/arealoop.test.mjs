@@ -466,3 +466,19 @@ test('a frame can be asked for as a window around its moment', () => {
   assert.equal(windowAround('2026-12-28T07:00:00Z', 0), null);
   assert.ok(WINDOW_AFTER >= 2 && WINDOW_AFTER <= 10);
 });
+
+import { outOfSight } from '../frontend/js/arealoop.js';
+
+test('Meteosat cannot see Cuba; GOES-East can, and is named', () => {
+  const meteosat = { id: 'mtg_fd:rgb_firetemperature', title: 'Meteosat MTG Fire Temperature' };
+  const cuba = [-76.3, 21.0];
+  assert.match(outOfSight(meteosat, ...cuba), /use GOES-East/);
+  assert.equal(outOfSight(meteosat, 20, 45), '');               // Serbia
+  assert.equal(outOfSight({ id: 'GOES-East_ABI_GeoColor', title: 'GOES-East · GeoColor' }, ...cuba), '');
+  assert.match(outOfSight({ id: 'GOES-East_ABI_GeoColor', title: 'GOES-East · GeoColor' }, 30, 50),
+    /use Meteosat/);
+  assert.match(outOfSight({ id: 'GOES-West_ABI_GeoColor', title: 'GOES-West' }, 140, 35),
+    /none of the satellites here/);
+  // Not geostationary: no opinion.
+  assert.equal(outOfSight({ id: 'VIIRS_NOAA20_Thermal_Anomalies_375m_All', title: 'VIIRS' }, ...cuba), '');
+});

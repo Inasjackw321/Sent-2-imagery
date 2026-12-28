@@ -1052,6 +1052,8 @@ function shortName(layer) {
     // The satellite's name is already the heading above the list, so it is
     // only taking room away from the part that says which product this is.
     .replace(/^(sentinel[-\s]?[35]p?|metop[-\s]?[abc]?|meteosat|msg|mtg|fci|seviri|avhrr)\s*/i, '')
+    // "GOES-East · GeoColor" under the GOES heading: "East · GeoColor".
+    .replace(/^goes[-\s]/i, '')
     .replace(/\s*\(.*\)\s*$/, '')
     .trim()
     .slice(0, 18) || layer.id.split(':').pop().slice(0, 18);
@@ -1134,7 +1136,7 @@ function paint() {
   } else {
     // Said once, because it is the question the picker raises: why are these
     // two not in the list of satellites you can search by date?
-    if ((chosen.layer.source_family ?? chosen.family.key) !== 'nasa') {
+    if (!['nasa', 'goes'].includes(chosen.layer.source_family ?? chosen.family.key)) {
       lines.push('Published as NetCDF rather than tiled GeoTIFF, so these are '
         + 'live layers rather than scenes you can pick a date for.');
     }

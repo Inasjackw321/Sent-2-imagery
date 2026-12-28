@@ -164,9 +164,11 @@ class TestTheRoutes:
 
         monkeypatch.setattr(copernicus, "layers", down)
         monkeypatch.setattr(gibs, "family", lambda refresh=False: gibs.sort_layers(XML, now=NOW))
+        monkeypatch.setattr(gibs, "goes_family",
+                            lambda refresh=False: {**gibs.GOES_FAMILY, "layers": [], "stale": 0})
         got = client.get("/api/copernicus").json()
         # Detect fires gathers NASA's fire layer; the rest stay under NASA.
-        assert [f["key"] for f in got["families"]] == ["fires", "nasa"]
+        assert [f["key"] for f in got["families"]] == ["fires", "goes", "nasa"]
 
     def test_both_down_is_an_error(self, client, monkeypatch):
         monkeypatch.setattr(config, "DEMO_MODE", False)
@@ -177,6 +179,8 @@ class TestTheRoutes:
         monkeypatch.setattr(copernicus, "layers", down)
         monkeypatch.setattr(gibs, "family",
                             lambda refresh=False: {**gibs.FAMILY, "layers": [], "stale": 0})
+        monkeypatch.setattr(gibs, "goes_family",
+                            lambda refresh=False: {**gibs.GOES_FAMILY, "layers": [], "stale": 0})
         assert client.get("/api/copernicus").status_code == 502
 
 
@@ -206,3 +210,92 @@ def test_every_viirs_and_modis_fire_layer_is_offered_once_day_and_night():
         "fires_modis_aqua": "MODIS_Aqua_Thermal_Anomalies_All",
     }
     assert all(l["short"].endswith(("375 m", "1 km")) for l in fam["layers"])
+
+
+# ── GOES: the Americas every ten minutes ───────────────────────
+
+
+def instant(name, title, end="2026-11-09T11:20:00Z", start="2026-10-10T00:00:00Z"):
+    return (f"<Layer><Name>{name}</Name><Title>{title}</Title>"
+            f'<Dimension name="time" units="ISO8601" default="{end}">'
+            f"{start}/{end}/PT10M</Dimension></Layer>")
+
+
+GOES_XML = catalogue(
+    instant("GOES-East_ABI_GeoColor",
+            "GeoColor (True Color (Day), Multispectral IR (Night), GOES-East/ABI)"),
+    instant("GOES-East_ABI_Band13_Clean_Infrared",
+            "Clean Infrared (10.3 um, Band 13, 10 minute, GOES-East/ABI)"),
+    instant("GOES-East_ABI_Band7_Shortwave_Window",
+            "Shortwave Window (3.9 um, Band 7, 10 minute, GOES-East/ABI)"),
+    instant("GOES-West_ABI_GeoColor",
+            "GeoColor (True Color (Day), Multispectral IR (Night), GOES-West/ABI)"),
+    instant("GOES-West_ABI_Band13_Clean_Infrared", "Clean Infrared (GOES-West/ABI)",
+            end="2026-11-01T00:00:00Z"),
+    instant("Himawari_AHI_Band13_Clean_Infrared", "Clean Infrared (Himawari/AHI)"),
+    layer("VIIRS_NOAA20_Thermal_Anomalies_375m_All",
+          "Fires and Thermal Anomalies (Day and Night, VIIRS, NOAA-20)"),
+)
+
+
+def test_goes_east_and_west_one_layer_per_product_east_first():
+    fam = gibs.sort_goes(GOES_XML, now=NOW)
+    assert [l["id"] for l in fam["layers"]] == [
+        "GOES-East_ABI_GeoColor", "GOES-East_ABI_Band7_Shortwave_Window",
+        "GOES-East_ABI_Band13_Clean_Infrared", "GOES-West_ABI_GeoColor"]
+    assert fam["layers"][0]["title"] == "GOES-East · GeoColor"
+    assert fam["key"] == "goes" and fam["wms"] == "/api/gibs/wms"
+
+
+def test_a_goes_feed_hours_old_is_not_offered():
+    ids = [l["id"] for l in gibs.sort_goes(GOES_XML, now=NOW)["layers"]]
+    assert "GOES-West_ABI_Band13_Clean_Infrared" not in ids
+
+
+def test_goes_plays_every_ten_minutes_like_meteosat():
+    east = gibs.sort_goes(GOES_XML, now=NOW)["layers"][0]
+    assert east["animates"] and east["step_minutes"] == 10
+    times = [f["time"] for f in east["frames"]]
+    assert times[-1] == "2026-11-09T11:20:00Z" and times[-2] == "2026-11-09T11:10:00Z"
+
+
+def test_an_area_loop_of_goes_is_frames_through_the_nasa_proxy():
+    fam = gibs.sort_goes(GOES_XML, now=NOW)
+    plan = copernicus.history({"families": [fam], "attribution": "x"},
+                              "GOES-East_ABI_GeoColor", 48)
+    assert not plan["daily"] and len(plan["frames"]) == 288
+    assert plan["wms"] == "/api/gibs/wms" and plan["format"] == "image/jpeg"
+    assert "GOES" in plan["attribution"]
+
+
+def test_a_goes_fire_temperature_joins_detect_fires_after_meteosat():
+    xml = catalogue(instant("GOES-East_ABI_FireTemperature",
+                            "Fire Temperature (GOES-East/ABI)"))
+    goes = gibs.sort_goes(xml, now=NOW)
+    meteosat = {"key": "mtg", "short": "Meteosat", "layers": [
+        {"id": "mtg_fd:rgb_firetemperature", "title": "Fire Temperature RGB"}]}
+    fires = copernicus.gather_fires([meteosat, goes])[0]
+    assert [l["id"] for l in fires["layers"]] == [
+        "mtg_fd:rgb_firetemperature", "GOES-East_ABI_FireTemperature"]
+    assert fires["layers"][1]["title"] == "GOES-East · Fire temperature"
+    assert fires["layers"][1]["wms"] == "/api/gibs/wms"
+
+
+def test_the_demo_and_the_live_catalogue_carry_goes(monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    monkeypatch.setattr(config, "DEMO_MODE", True)
+    got = TestClient(app).get("/api/copernicus").json()
+    goes = next(f for f in got["families"] if f["key"] == "goes")
+    assert goes["layers"] and all(l["animates"] for l in goes["layers"])
+    monkeypatch.setattr(config, "DEMO_MODE", False)
+
+    def down(refresh=False):
+        raise copernicus.CopernicusError("EUMETSAT View could not be reached")
+
+    monkeypatch.setattr(copernicus, "layers", down)
+    monkeypatch.setattr(gibs, "family", lambda refresh=False: {**gibs.FAMILY, "layers": [], "stale": 0})
+    monkeypatch.setattr(gibs, "goes_family", lambda refresh=False: gibs.sort_goes(GOES_XML, now=NOW))
+    got = TestClient(app).get("/api/copernicus")
+    assert got.status_code == 200
+    assert "goes" in [f["key"] for f in got.json()["families"]]

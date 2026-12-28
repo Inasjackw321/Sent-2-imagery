@@ -641,12 +641,51 @@ export function keyAction(key, shift = false) {
 
 // ── Loading ────────────────────────────────────────────────────
 
+// The geostationary satellites here, and the longitude each sits over. Each
+// sees about 65° either side of that before the Earth curves away -- past it
+// the picture is the edge of the disc smeared flat, and then nothing.
+export const GEOSTATIONARY = [
+  { name: 'Meteosat', lon: 0, words: /meteosat|\bmtg\b|\bmsg\b|mtg_|msg_|fci|seviri/i },
+  { name: 'GOES-East', lon: -75.2, words: /goes[-_ ]?east/i },
+  { name: 'GOES-West', lon: -137.2, words: /goes[-_ ]?west/i },
+];
+export const SEES_DEGREES = 65;
+
+/** How far a longitude is from a satellite's, round the world either way. */
+function lonApart(a, b) {
+  return Math.abs((((a - b) % 360) + 540) % 360 - 180);
+}
+
+/**
+ * Why a geostationary product cannot show this place, naming the satellite
+ * that can -- or '' if it can, or if it is not a geostationary product.
+ */
+export function outOfSight(layer, lon, lat = 0) {
+  const said = `${layer?.id ?? ''} ${layer?.title ?? ''} ${layer?.full_title ?? ''}`;
+  const sat = GEOSTATIONARY.find((g) => g.words.test(said));
+  if (!sat) return '';
+  if (lonApart(lon, sat.lon) <= SEES_DEGREES && Math.abs(lat) <= 75) return '';
+  const better = GEOSTATIONARY
+    .filter((g) => g !== sat && lonApart(lon, g.lon) <= SEES_DEGREES)
+    .sort((a, b) => lonApart(lon, a.lon) - lonApart(lon, b.lon))[0];
+  const where = sat.lon === 0 ? '0°' : `${Math.abs(sat.lon)}°W`;
+  return `${sat.name} sits over ${where} and cannot see this far round the Earth`
+    + (better ? ` — use ${better.name} in the live panel for this area.`
+      : ' — none of the satellites here look this way.');
+}
+
 /**
  * Ask how far back to look over `bounds`, then fetch and play it. `layer` is
  * the live panel's layer entry: its id, title, cadence and how far back it is
  * held. Resolves false if the choice was cancelled.
  */
 export async function askAndStartAreaLoop({ layer, bounds, last = null }) {
+  const centre = bounds.getCenter();
+  const blind = outOfSight(layer, centre.lng, centre.lat);
+  if (blind) {
+    toast(blind, 'warn');
+    return false;
+  }
   const info = {
     title: layer.title, step: layer.step_minutes ?? 10, newest: layer.newest,
     oldest: layer.oldest, daily: Boolean(layer.spans_days ?? !layer.animates),

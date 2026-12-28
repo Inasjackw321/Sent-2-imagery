@@ -672,7 +672,7 @@ def copernicus_layers(refresh: bool = Query(False)) -> dict:
 
 
 def _live_catalogue(refresh: bool = False) -> dict:
-    """EUMETSAT's families and NASA's, as one catalogue for the live panel.
+    """EUMETSAT's families, GOES and NASA's, as one catalogue for the live panel.
 
     Either can be down without taking the other with it: NASA's family says
     its own problem, and if EUMETSAT is the one down the panel still gets
@@ -680,20 +680,23 @@ def _live_catalogue(refresh: bool = False) -> dict:
     """
     if config.DEMO_MODE:
         found = copernicus.demo()
-        found["families"] = copernicus.gather_fires([*found["families"], gibs.demo()])
+        found["families"] = copernicus.gather_fires(
+            [*found["families"], gibs.goes_demo(), gibs.demo()])
         return found
     nasa = gibs.family(refresh=refresh)
+    # GOES: the Americas every ten minutes, where Meteosat cannot see.
+    goes = gibs.goes_family(refresh=refresh)
     try:
         found = copernicus.layers(refresh=refresh)
     except copernicus.CopernicusError:
-        if not nasa["layers"]:
+        if not nasa["layers"] and not goes["layers"]:
             raise
         found = {"families": [], "wms": copernicus.TILES,
                  "attribution": gibs.ATTRIBUTION,
                  "live_within_hours": copernicus.LIVE_WITHIN.total_seconds() / 3600,
                  "days_offered": copernicus.DAYS_OFFERED}
     # Every fire product in one family at the top: see copernicus.gather_fires.
-    found["families"] = copernicus.gather_fires([*found["families"], nasa])
+    found["families"] = copernicus.gather_fires([*found["families"], goes, nasa])
     return found
 
 

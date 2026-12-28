@@ -294,3 +294,161 @@ def demo() -> dict[str, Any]:
               for ident, title, subject in seeded]
     copernicus.shortlist("nasa", layers)
     return {**FAMILY, "layers": layers, "stale": 0}
+
+
+# ── GOES: the Americas every ten minutes ───────────────────────
+#
+# Meteosat sits over 0° longitude and sees Europe, Africa and the Atlantic.
+# West of about 65°W the Earth curves away from it -- Cuba is on the very
+# edge of its disc, and the rest of the Americas past it -- so a Meteosat loop
+# of those places is a loop of nothing. NOAA's GOES satellites do the same
+# job over the other side of the world: GOES-East over 75°W (the Americas and
+# the Atlantic), GOES-West over 137°W (the Pacific and western America),
+# each photographing its whole disc every ten minutes. NASA publishes them
+# through GIBS, the same service as the layers above, at the same cadence.
+#
+# Picked out by what each product is rather than its exact name, as above,
+# one per product per satellite.
+
+GOES_FAMILY: dict[str, Any] = {
+    "key": "goes",
+    "short": "GOES",
+    "label": "GOES-East & West · the Americas every 10 minutes",
+    "colour": "#ffd166",
+    "resolution": "0.5 – 2 km",
+    "spans_days": False,
+    "time_as_date": False,
+    # Geostationary: a frame more than a few hours old is a broken feed.
+    "live_within_hours": 6,
+    "wms": TILES,
+    "attribution": "NOAA GOES · NASA EOSDIS GIBS",
+    "about": "NOAA's geostationary satellites, through NASA GIBS: GOES-East "
+             "over the Americas and the Atlantic, GOES-West over the Pacific "
+             "and western America, each a frame every ten minutes, day and "
+             "night. What Meteosat is for Europe and Africa. Use Highlight an "
+             "area to play any of them back.",
+    "words": (),
+}
+
+GOES_SATS = (
+    ("East", ("goes-east", "goes_east", "goes east")),
+    ("West", ("goes-west", "goes_west", "goes west")),
+)
+
+# What each product is, by words in its name or title, in the order offered.
+GOES_PRODUCTS = (
+    {"key": "geocolor", "label": "GeoColor", "words": ("geocolor",), "avoid": ()},
+    {"key": "firetemp", "label": "Fire temperature",
+     "words": ("fire temperature", "firetemperature", "fire_temperature"), "avoid": ()},
+    {"key": "swir", "label": "SWIR 3.9 µm",
+     "words": ("shortwave window", "shortwave_window", "band7", "band 7", "band_7"),
+     "avoid": ("band 70", "band 71")},
+    {"key": "ir", "label": "IR 10.3 µm",
+     "words": ("clean infrared", "clean_infrared", "band13", "band 13", "band_13"),
+     "avoid": ()},
+    {"key": "visible", "label": "Visible",
+     "words": ("red visible", "red_visible", "band2_", "band 2,", "band 2)"), "avoid": ()},
+    {"key": "airmass", "label": "Air mass", "words": ("air mass", "air_mass", "airmass"),
+     "avoid": ()},
+)
+
+GOES_STEP_MINUTES = 10
+
+
+def goes_product_of(name: str, title: str) -> tuple[str, str] | None:
+    """(satellite, product key) for a GOES layer, or None."""
+    low = f"{name} {title}".lower()
+    sat = next((label for label, words in GOES_SATS if any(w in low for w in words)), None)
+    if sat is None or "abi" not in low and "goes" not in low:
+        return None
+    for product in GOES_PRODUCTS:
+        if any(w in low for w in product["words"]) and not any(w in low for w in product["avoid"]):
+            return sat, product["key"]
+    return None
+
+
+def sort_goes(xml: str, now: dt.datetime | None = None) -> dict[str, Any]:
+    """The GOES family: one layer per product per satellite, East first."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        root = mtg.ET.fromstring(xml)
+    except mtg.ET.ParseError as exc:
+        raise GibsError(f"NASA GIBS sent a catalogue that would not parse: {exc}") from exc
+    within = dt.timedelta(hours=GOES_FAMILY["live_within_hours"])
+    best: dict[tuple[str, str], tuple[tuple, dict]] = {}
+    for node in root.iter(f"{mtg._WMS_NS}Layer"):
+        name = mtg._text(node, "Name")
+        if not name:
+            continue
+        title = mtg._text(node, "Title") or name
+        found = goes_product_of(name, title)
+        if found is None:
+            continue
+        newest, entry = mtg._entry(node, name, title)
+        if newest is None or now - newest > within:
+            continue
+        # The freshest, then the shortest name: the plain product, not a variant.
+        rank = (newest, -len(name))
+        if found not in best or rank > best[found][0]:
+            best[found] = (rank, {**entry, "newest_dt": newest})
+    layers = []
+    order = [p["key"] for p in GOES_PRODUCTS]
+    labels = {p["key"]: p["label"] for p in GOES_PRODUCTS}
+    for sat, _ in GOES_SATS:
+        for key in order:
+            if (sat, key) not in best:
+                continue
+            entry = dict(best[(sat, key)][1])
+            newest = entry.pop("newest_dt")
+            step = entry.get("step_minutes") or GOES_STEP_MINUTES
+            entry.update({
+                "full_title": entry["title"],
+                "title": f"GOES-{sat} · {labels[key]}",
+                "frames": copernicus.frames_for(GOES_FAMILY, newest, step),
+                "step_minutes": step, "animates": True, "live": True,
+                "family": "goes", "subject": f"{sat.lower()}_{key}",
+                "age_minutes": round((now - newest).total_seconds() / 60),
+                "time_default": mtg._stamp(newest),
+                "rank": len(layers), "everyday": True, "pinned": False,
+            })
+            layers.append(entry)
+    return {**GOES_FAMILY, "layers": layers, "stale": 0}
+
+
+_goes_sorted: tuple[float, dict[str, Any]] | None = None
+
+
+def goes_family(refresh: bool = False) -> dict[str, Any]:
+    """The GOES family for the live panel, or an empty one that says why."""
+    global _goes_sorted
+    with _lock:
+        held = _goes_sorted
+    if held and not refresh and time.time() - held[0] < SORTED_SECONDS:
+        return held[1]
+    try:
+        found = sort_goes(capabilities(refresh=refresh))
+    except GibsError as exc:
+        return {**GOES_FAMILY, "layers": [], "stale": 0, "problem": str(exc)}
+    with _lock:
+        _goes_sorted = (time.time(), found)
+    return found
+
+
+def goes_demo() -> dict[str, Any]:
+    """Stand-in GOES layers for the demo build."""
+    now = dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)
+    newest = now.replace(minute=now.minute - now.minute % 10) - dt.timedelta(minutes=40)
+    layers = []
+    for sat, ident in (("East", "GOES-East_ABI_GeoColor"), ("East", "GOES-East_ABI_Band7_Shortwave_Window"),
+                       ("West", "GOES-West_ABI_GeoColor")):
+        key = "geocolor" if "GeoColor" in ident else "swir"
+        label = next(p["label"] for p in GOES_PRODUCTS if p["key"] == key)
+        layers.append({
+            "id": ident, "title": f"GOES-{sat} · {label}", "full_title": f"{ident} (demo)",
+            "newest": mtg._stamp(newest), "oldest": mtg._stamp(newest - dt.timedelta(days=30)),
+            "time_default": mtg._stamp(newest),
+            "frames": copernicus.frames_for(GOES_FAMILY, newest, GOES_STEP_MINUTES),
+            "step_minutes": GOES_STEP_MINUTES, "animates": True, "live": True,
+            "family": "goes", "subject": f"{sat.lower()}_{key}", "age_minutes": 40,
+            "rank": len(layers), "everyday": True, "pinned": False})
+    return {**GOES_FAMILY, "layers": layers, "stale": 0}
