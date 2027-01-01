@@ -441,7 +441,8 @@ def _to_physical(raw, scene: dict, band: str | None = None) -> np.ma.MaskedArray
     """Stored numbers to the units the band is actually in."""
     sat = config.satellite(scene.get("satellite"))
     if sat["kind"] == "radar":
-        return _to_decibels(raw)
+        # Terrain corrected is calibrated power already; GRD is amplitude.
+        return _power_to_decibels(raw) if scene.get("rtc") else _to_decibels(raw)
 
     # Sentinel-2 stores reflectance in ten-thousandths, with a baseline offset
     # on newer scenes. Landsat Collection 2 scales and shifts it instead. A
@@ -461,6 +462,24 @@ def _to_physical(raw, scene: dict, band: str | None = None) -> np.ma.MaskedArray
     # a plausible-looking temperature where there is no measurement.
     mask = np.ma.getmaskarray(raw) | (raw.data == 0) if thermal else np.ma.getmaskarray(raw)
     return np.ma.masked_array((data * scale + offset).astype("float32"), mask=mask)
+
+
+# The quietest return worth drawing from terrain-corrected power: -50 dB,
+# below the instrument's noise floor, so nothing real is clipped.
+RTC_FLOOR = 1e-5
+
+
+def _power_to_decibels(raw) -> np.ma.MaskedArray:
+    """Terrain-corrected Sentinel-1 (gamma0, linear power) to decibels.
+
+    Calibrated, unlike GRD's amplitude: still water reads about -25 dB and a
+    town about 0, where GRD's numbers run +28 to +70. The pictures stretch
+    from each scene's own figures, so they draw the same either way.
+    """
+    power = np.ma.filled(raw.astype("float32"), np.nan)
+    bad = ~np.isfinite(power) | (power <= 0) | (power <= -30000)
+    db = (10.0 * np.log10(np.maximum(np.where(bad, RTC_FLOOR, power), RTC_FLOOR))).astype("float32")
+    return np.ma.masked_array(db, mask=np.ma.getmaskarray(raw) | bad)
 
 
 def _to_decibels(raw) -> np.ma.MaskedArray:

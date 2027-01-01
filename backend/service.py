@@ -472,6 +472,38 @@ def _enhance_rgb(rgb: np.ndarray, req: dict, applied: list[str],
 
 
 def render(req: dict) -> dict:
+    """Render a request, drawing Sentinel-1 terrain corrected where it can.
+
+    Every pass of a radar render is swapped for its terrain-corrected copy
+    (stac.rtc_scene) if every one of them has one -- all or none, because the
+    two are on different scales and a merge or a difference of one of each
+    would be a picture of the calibration. Anything going wrong with those
+    copies is a render of the GRD instead, never an error.
+    """
+    if req.get("terrain") is False or req.get("_rtc") is not None:
+        return _render(req)
+    scenes = req.get("scenes") or [req.get("scene")]
+    if not scenes or any(s is None for s in scenes):
+        if not req.get("scene_id"):
+            return _render(req)
+        try:
+            scenes = [stac.get_scene(req["scene_id"], req.get("satellite"))]
+        except Exception:  # noqa: BLE001 -- the render below says why properly
+            return _render(req)
+        req = {**req, "scene": scenes[0]}
+    if satellite_of(scenes)["kind"] != "radar":
+        return _render(req)
+    swapped = [stac.rtc_scene(s) for s in scenes]
+    if all(swapped):
+        try:
+            return _render({**req, "_rtc": True, "scenes": swapped, "scene": swapped[0]}
+                           if req.get("scenes") else {**req, "_rtc": True, "scene": swapped[0]})
+        except raster.BandReadError:
+            pass        # unreadable for now: the GRD below
+    return _render({**req, "_rtc": False})
+
+
+def _render(req: dict) -> dict:
     geometry, grid = prepare(req)
 
     scenes = req.get("scenes") or [
@@ -519,6 +551,8 @@ def render(req: dict) -> dict:
             names = _needed_bands(mode, preset, index_name, sat, scenes)
 
     applied: list[str] = []
+    if req.get("_rtc"):
+        applied.append("terrain corrected (Sentinel-1 RTC, 10 m)")
 
     # Active fire is about one moment and the raw short-wave infrared. A
     # merge of dates averages a fire away; and Sentinel-2's cloud mask now
@@ -653,6 +687,8 @@ def render(req: dict) -> dict:
         "sar_merge": sar.merge_trouble(scenes),
         # What was shown instead of what was asked for, if anything.
         "sar_swapped": swapped,
+        # Drawn from the terrain-corrected copy of the pass, or the GRD.
+        "terrain_corrected": bool(req.get("_rtc")),
         "stretch": stretch_bounds,
         "legend": legend,
         "stats": stats,

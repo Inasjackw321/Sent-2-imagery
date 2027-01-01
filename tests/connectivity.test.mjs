@@ -311,15 +311,16 @@ test('and leaves out what it was not told', () => {
   assert.match(areaSaid(new Map([['X-Now', '0']])), /now 0%/);
 });
 
-test('it can be saved, as the very pixels on screen, with the mark', () => {
+test('it can be saved, as the very pixels on screen, mark on or off', () => {
   const saveBlock = block('async function saveArea(');
   // The bytes that arrived, kept -- not fetched back from the image's blob:
   // address, which the page's security policy does not let fetch read. That
   // was the first version, and it failed with "Failed to fetch".
   assert.match(saveBlock, /const blob = pictures\.get\(plot\);/);
   assert.doesNotMatch(saveBlock, /fetch\(/);
-  assert.match(block('async function fetchArea('), /pictures\.set\(plot, blob\)/);
-  assert.match(saveBlock, /_kaldockhi\.png`/);
+  assert.match(block('async function fetchArea('), /pictures\.set\(plot, Object\.assign\(blob/);
+  // Named for the mark the picture actually carries.
+  assert.match(saveBlock, /areaFileName\(name, historyHours, blob\.marked !== false\)/);
   assert.match(saveBlock, /savePicture\(/);
 });
 
@@ -441,4 +442,12 @@ test('a button coming up does not end a shape made of clicks', () => {
   assert.match(MAP.slice(at, at + 120), /if \(!drawing \|\| builtByClicking\(drawing\.mode\)\) return;/);
   const loose = MAP.indexOf('function looseEnd()');
   assert.match(MAP.slice(loose, loose + 120), /builtByClicking\(drawing\.mode\)/);
+});
+
+import { areaFileName } from '../frontend/js/connectivity.js';
+
+test('the saved area graph is named for its mark', () => {
+  assert.equal(areaFileName('Zhytomyr Oblast', 48, true), 'connectivity_zhytomyr-oblast_48h_kaldockhi.png');
+  assert.equal(areaFileName('Zhytomyr Oblast', 48, false), 'connectivity_zhytomyr-oblast_48h.png');
+  assert.equal(areaFileName('', 24, false), 'connectivity_area_24h.png');
 });

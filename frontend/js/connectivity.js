@@ -511,6 +511,23 @@ export function edges(bounds) {
   };
 }
 
+// Whether the area graph carries the @Kaldockhi mark. Remembered on this
+// computer, because whoever turns it off once wants it off next time too.
+const MARK_KEY = 'connectivity.mark';
+function markOn() {
+  try { return localStorage.getItem(MARK_KEY) !== 'off'; } catch { return true; }
+}
+function setMark(on) {
+  try { localStorage.setItem(MARK_KEY, on ? 'on' : 'off'); } catch { /* not kept */ }
+}
+
+/** What the saved area graph is called, with or without the mark. */
+export function areaFileName(name, hours, mark = true) {
+  const slug = String(name ?? 'area').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || 'area';
+  return `connectivity_${slug}_${hours}h${mark ? '_kaldockhi' : ''}.png`;
+}
+
 function openArea(area, { redraw = false, id = null } = {}) {
   const winId = id ?? `${WIN}area:${(areas += 1)}`;
   const span = (store.config?.connectivity?.history ?? {})[historyHours] ?? `${historyHours} h`;
@@ -524,12 +541,24 @@ function openArea(area, { redraw = false, id = null } = {}) {
     class: 'net-save', type: 'button', disabled: true,
     onclick: () => saveArea(plot, winId),
   }, 'Save PNG');
+  // On or off, and the picture redrawn at once to match: what is saved is
+  // what is on screen.
+  const mark = el('label', { class: 'net-mark', title: 'The @Kaldockhi mark across the graph and in its corner' },
+    el('input', {
+      type: 'checkbox', checked: markOn(),
+      onchange: (e) => {
+        setMark(e.target.checked);
+        save.disabled = true;
+        fetchArea(winId, area, plot, waiting, save, { quiet: true });
+      },
+    }), 'Watermark');
+  const saveRow = el('span', { class: 'net-save-pair' }, mark, save);
 
   if (redraw && isOpen(winId)) {
     const existing = document.querySelector(`[data-win="${CSS.escape(winId)}"]`);
     existing?.querySelector('.win-body')?.replaceChildren(plot);
     existing?.querySelector('.win-foot')?.replaceWith(
-      el('div', { class: 'win-foot' }, areaNote(span, save)));
+      el('div', { class: 'win-foot' }, areaNote(span, saveRow)));
   } else {
     graphs.set(winId, { area });
     outlines.set(winId, (area.corners
@@ -541,7 +570,7 @@ function openArea(area, { redraw = false, id = null } = {}) {
       where: 'every probe inside the area',
       body: plot,
       sizes: [560, 'min(1100px, calc(100vw - 40px))'],
-      foot: areaNote(span, save),
+      foot: areaNote(span, saveRow),
       onClose: () => {
         graphs.delete(winId);
         stopTicking(winId);
@@ -590,7 +619,7 @@ async function fetchArea(id, area, plot, waiting, save, { quiet = false } = {}) 
   tokens.set(id, token);
   const stamp = plot.querySelector('[data-live]');
   const url = api.areaGraphUrl({ ...edges(area.bounds), hours: historyHours,
-                                 poly: cornersParam(area.corners) });
+                                 poly: cornersParam(area.corners), mark: markOn() });
   let blobUrl = null;
   let said = '';
   try {
@@ -605,7 +634,7 @@ async function fetchArea(id, area, plot, waiting, save, { quiet = false } = {}) 
     }
     said = areaSaid(res.headers);
     const blob = await res.blob();
-    if (tokens.get(id) === token) pictures.set(plot, blob);
+    if (tokens.get(id) === token) pictures.set(plot, Object.assign(blob, { marked: markOn() }));
     blobUrl = URL.createObjectURL(blob);
   } catch (err) {
     if (tokens.get(id) !== token) return;
@@ -649,7 +678,6 @@ async function saveArea(plot, id) {
   if (!blob) return;
   const name = (document.querySelector(`[data-win="${CSS.escape(id)}"] .win-where`)
     ?.textContent ?? 'area').split(' · ')[0];
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'area';
-  await savePicture(blob, `connectivity_${slug}_${historyHours}h_kaldockhi.png`,
+  await savePicture(blob, areaFileName(name, historyHours, blob.marked !== false),
                     { title: `Internet connectivity · ${name}`, what: 'The area graph' });
 }

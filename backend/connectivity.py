@@ -1280,7 +1280,7 @@ def area_colour(share: float) -> tuple[int, int, int]:
     return _AREA_BAD
 
 
-def plot_area(found: dict[str, Any]) -> bytes:
+def plot_area(found: dict[str, Any], mark: bool = True) -> bytes:
     """The area graph: one bar per step, coloured by how much was up.
 
     Deliberately its own look: bars rather than a filled line, a left-aligned
@@ -1402,14 +1402,17 @@ def plot_area(found: dict[str, Any]) -> bytes:
         kx += 165
 
     # The mark: large and faint across the chart, and small and solid in the
-    # corner, so a crop that loses one keeps the other.
-    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    ImageDraw.Draw(layer).text((width / 2, (top + bottom) / 2), WATERMARK,
-                               font=_font(150), fill=(255, 255, 255, 30), anchor="mm")
-    layer = layer.rotate(-12, resample=Image.BICUBIC, center=(width / 2, (top + bottom) / 2))
-    image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
-    ImageDraw.Draw(image).text((width - 70, 60), WATERMARK, font=mid,
-                               fill=_AREA_INK, anchor="ra")
+    # corner, so a crop that loses one keeps the other. Both left off when
+    # asked: the picture is yours to use without it.
+    if mark:
+        layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).text((width / 2, (top + bottom) / 2), WATERMARK,
+                                   font=_font(150), fill=(255, 255, 255, 30), anchor="mm")
+        layer = layer.rotate(-12, resample=Image.BICUBIC,
+                             center=(width / 2, (top + bottom) / 2))
+        image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
+        ImageDraw.Draw(image).text((width - 70, 60), WATERMARK, font=mid,
+                                   fill=_AREA_INK, anchor="ra")
 
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")

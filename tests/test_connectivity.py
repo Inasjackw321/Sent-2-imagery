@@ -877,6 +877,31 @@ class TestTheAreaPicture:
         assert has_colour(corner, net._AREA_INK)
         assert net.WATERMARK == "@Kaldockhi"
 
+    def test_the_mark_can_be_left_off(self):
+        """Both marks go: the solid one in the corner, and the faint one
+        across the chart -- which is the only difference between the two."""
+        from PIL import Image
+        import io
+        import numpy as np
+        marked = np.asarray(Image.open(io.BytesIO(net.plot_area(self._found()))).convert("RGB"))
+        plain = np.asarray(Image.open(io.BytesIO(
+            net.plot_area(self._found(), mark=False))).convert("RGB"))
+        corner = Image.fromarray(plain).crop(
+            (net.AREA_PLOT_SIZE[0] - 260, 55, net.AREA_PLOT_SIZE[0] - 60, 100))
+        assert not has_colour(corner, net._AREA_INK)
+        assert (marked != plain).any(axis=-1).mean() > 0.005
+
+    def test_the_route_takes_the_switch(self, monkeypatch):
+        from fastapi.testclient import TestClient
+        from backend import app as app_module, config
+        monkeypatch.setattr(config, "DEMO_MODE", True)
+        client = TestClient(app_module.app)
+        box = {"west": AREA[0], "south": AREA[1], "east": AREA[2], "north": AREA[3], "hours": 48}
+        on = client.get("/api/connectivity/area.png", params=box)
+        off = client.get("/api/connectivity/area.png", params={**box, "mark": "0"})
+        assert on.status_code == off.status_code == 200
+        assert on.content != off.content
+
     def test_trouble_is_red_and_calm_is_teal(self):
         assert net.area_colour(1.0) == net._AREA_GOOD
         assert net.area_colour(0.9) == net._AREA_WOBBLE

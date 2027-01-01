@@ -425,6 +425,8 @@ def connectivity_area_graph(
     # is given, the probes counted are the ones inside it, and the four edges
     # above are only the box RIPE is asked about.
     poly: str = Query("", max_length=8000),
+    # The @Kaldockhi mark across the chart and in its corner; 0 leaves it off.
+    mark: bool = Query(True),
 ) -> Response:
     """Every probe in a drawn area, as one line of how much of it was online.
 
@@ -452,7 +454,7 @@ def connectivity_area_graph(
         raise HTTPException(404, "No RIPE Atlas probes were online in that box during the "
                                  "window. Try a larger area.")
     pct = lambda v: "" if v is None else str(round(100 * v))  # noqa: E731
-    return Response(content=connectivity.plot_area(found), media_type="image/png", headers={
+    return Response(content=connectivity.plot_area(found, mark=mark), media_type="image/png", headers={
         "Cache-Control": "no-store",
         "X-Probes": str(found["members"]),
         "X-In-Box": str(found["in_box"]),

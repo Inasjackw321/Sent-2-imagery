@@ -2503,3 +2503,6 @@ body.is-walled { overflow: hidden; }
   .loop-bar { right: 16px; }
 }
 .loop-trace-said.is-missing { color: #8fd8f7; }
+.net-save-pair { display: inline-flex; align-items: center; gap: 10px; }
+.net-mark { display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
+  color: var(--ink-dim); cursor: pointer; user-select: none; }

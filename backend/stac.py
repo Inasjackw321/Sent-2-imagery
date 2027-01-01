@@ -17,6 +17,7 @@ import datetime as dt
 import hashlib
 import math
 import threading
+import time
 from typing import Any
 
 import requests
@@ -300,7 +301,8 @@ def sign_href(scene: dict, href: str) -> str:
     source = config.SOURCES.get(scene.get("source") or "")
     if not source or not source.get("sign") or not href.startswith("http"):
         return href
-    token = _token(source, config.satellite(scene.get("satellite"))["collection"])
+    token = _token(source, scene.get("collection")
+                   or config.satellite(scene.get("satellite"))["collection"])
     if not token:
         return href
     return f"{href}{'&' if '?' in href else '?'}{token}"
@@ -328,6 +330,80 @@ def _token(source: dict, collection: str) -> str:
     with _token_lock:
         _tokens[key] = (expiry, token)
     return token
+
+
+# ── Sentinel-1, terrain corrected ──────────────────────────────
+#
+# A Sentinel-1 GRD file is in the radar's own geometry, not a map's: it is
+# placed on the ground by a sparse grid of control points, which this app
+# fits and then resamples again onto the picture -- two interpolations, and
+# a fit that knows nothing of the hills, so slopes facing the radar are
+# squashed bright and the far sides stretched dark and everything sits a
+# little off.
+#
+# The Planetary Computer also publishes every pass terrain corrected
+# (sentinel-1-rtc): orthorectified on a real 10 m map grid against a
+# terrain model, and radiometrically flattened, so brightness is the
+# ground's and not the slope's. Calibrated gamma0, in linear power. Same
+# pass, same id with "_rtc" on the end. Where it exists it is the better
+# picture in every way, so it is used; where it does not, the GRD is.
+
+RTC_COLLECTION = "sentinel-1-rtc"
+RTC_SOURCE = "planetary-computer"
+_rtc_held: dict[str, tuple[float, dict | None]] = {}
+RTC_FOUND_SECONDS = 6 * 3600
+RTC_MISSING_SECONDS = 30 * 60
+
+
+def rtc_id(scene_id: str) -> str:
+    """The terrain-corrected item's id for a GRD scene id."""
+    base = str(scene_id or "").removesuffix(".SAFE")
+    return base if base.endswith("_rtc") else f"{base}_rtc"
+
+
+def rtc_scene(scene: dict, get=None) -> dict | None:
+    """The same pass, terrain corrected, as a scene -- or None if there is none.
+
+    Asked of the Planetary Computer by id, held for hours once found and for
+    half an hour once missing (it is published some days after the GRD).
+    Never raises: a lookup that fails is a GRD render, not an error.
+    """
+    if scene.get("rtc"):
+        return scene
+    if scene.get("demo") or config.satellite(scene.get("satellite"))["kind"] != "radar":
+        return None
+    # Only a pass that came from an online catalogue has a copy there: a file
+    # on disk, or a scene made up for a test, has not.
+    hrefs = [h for h in (scene.get("assets") or {}).values() if isinstance(h, str)]
+    if not hrefs or not all(h.startswith("http") for h in hrefs):
+        return None
+    ident = rtc_id(scene.get("id", ""))
+    now = time.time()
+    held = _rtc_held.get(ident)
+    if held and now < held[0]:
+        return {**scene, **held[1]} if held[1] else None
+    url = f"{config.SOURCES[RTC_SOURCE]['stac']}/collections/{RTC_COLLECTION}/items/{ident}"
+    try:
+        resp = (get or _session.get)(url, timeout=20)
+    except requests.RequestException:
+        _rtc_held[ident] = (now + 5 * 60, None)
+        return None
+    if resp.status_code != 200:
+        _rtc_held[ident] = (now + RTC_MISSING_SECONDS, None)
+        return None
+    try:
+        item = resp.json()
+    except ValueError:
+        return None
+    hrefs = {name.lower(): href for name, asset in (item.get("assets") or {}).items()
+             if name.lower() in ("vv", "vh", "hh", "hv") and (href := _best_href(asset))}
+    if not ({"vv", "hh"} & set(hrefs)):
+        _rtc_held[ident] = (now + RTC_MISSING_SECONDS, None)
+        return None
+    found = {"id": ident, "grd_id": scene.get("id"), "assets": hrefs, "rtc": True,
+             "source": RTC_SOURCE, "collection": RTC_COLLECTION}
+    _rtc_held[ident] = (now + RTC_FOUND_SECONDS, found)
+    return {**scene, **found}
 
 
 def _parse_time(value) -> dt.datetime | None:

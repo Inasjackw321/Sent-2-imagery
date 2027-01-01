@@ -82,7 +82,7 @@ export const api = {
     `/api/connectivity/probe.png?${new URLSearchParams({
       id, hours, state, since: since ?? '',
     })}`,
-  areaGraphUrl: ({ west, south, east, north, hours, poly = '' }) =>
+  areaGraphUrl: ({ west, south, east, north, hours, poly = '', mark = true }) =>
     `/api/connectivity/area.png?${new URLSearchParams({
       west: west.toFixed(4), south: south.toFixed(4),
       east: east.toFixed(4), north: north.toFixed(4), hours,
@@ -90,6 +90,7 @@ export const api = {
       // still sent, and are what RIPE is asked about; the shape is what is
       // counted.
       ...(poly ? { poly } : {}),
+      ...(mark ? {} : { mark: '0' }),
     })}`,
   traceUrl: ({ network, station, channel, loc = '', minutes }) =>
     `/api/seismographs/trace.png?${new URLSearchParams({
