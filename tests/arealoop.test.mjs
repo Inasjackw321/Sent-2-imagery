@@ -398,10 +398,13 @@ const sheet = (n, [r, g, b, a = 255]) => {
   return d;
 };
 
-test('a blank picture is nothing drawn, or one flat sheet of white or black', () => {
+test('a blank picture is a flat white sheet, and nothing else', () => {
   assert.ok(isBlank(sheet(1000, [255, 255, 255])));
-  assert.ok(isBlank(sheet(1000, [0, 0, 0])));
-  assert.ok(isBlank(sheet(1000, [10, 20, 30, 0])));
+  // A winter night in the Fire Temperature picture is black, and real.
+  assert.ok(!isBlank(sheet(1000, [0, 0, 0])));
+  assert.ok(!isBlank(sheet(1000, [1, 0, 2])));
+  // A day with no fires in a detections layer: nothing drawn, and real.
+  assert.ok(!isBlank(sheet(1000, [10, 20, 30, 0])));
   // Flat but a real colour: a calm sea at night. Kept.
   assert.ok(!isBlank(sheet(1000, [60, 10, 20])));
   const varied = sheet(1000, [0, 0, 0]);

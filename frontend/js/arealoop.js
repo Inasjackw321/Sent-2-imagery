@@ -127,13 +127,19 @@ export const NO_PICTURE = 'EUMETSAT has no picture for that time';
 
 /**
  * Whether a frame is a blank picture, which is what a WMS may send for a
- * moment it has nothing for instead of an error: nothing drawn at all, or
- * one flat sheet of its background -- white, as WMS fills by default, or
- * black. Flat and some other colour is real imagery (a calm sea at night is
- * a dull red, not nothing), so that is kept. Sampled.
+ * moment it has nothing for instead of an error: one flat sheet of white,
+ * the background a WMS fills with by default. Sampled.
+ *
+ * Not black, though it used to be. Meteosat's Fire Temperature picture is
+ * made mostly of sunlight, so over cold ground on a winter night it is black
+ * from edge to edge -- and every night frame of a loop was being thrown away
+ * as "no picture", which is what the long gaps in the heat strip were.
+ * Nor a picture with nothing drawn on it: a fire product that draws only the
+ * fires it detected is transparent everywhere on a day with none, and that
+ * is the answer, not a missing frame.
  */
 export function isBlank(data) {
-  if (!data?.length) return true;
+  if (!data?.length) return false;
   let lo = 255;
   let hi = 0;
   let seen = false;
@@ -146,7 +152,7 @@ export function isBlank(data) {
     if (v > hi) hi = v;
     if (hi - lo > 3) return false;
   }
-  return !seen || lo >= 250 || hi <= 2;
+  return seen && lo >= 250;
 }
 
 /**
@@ -1006,7 +1012,11 @@ async function heated(img, format = 'image/jpeg', pxPerKm = 1) {
     const radius = localRadius(pxPerKm);
     drawn = drawnShare(pixels.data);
     // A flat, one-colour picture is EUMETSAT having nothing for that moment.
-    if (isBlank(pixels.data)) return { hot: null, thermal: null, spots: [], drawn, blank: true };
+    // Only a staring satellite's JPEG: a day of a fly-over product is a
+    // transparent PNG with only its detections drawn.
+    if (format === 'image/jpeg' && isBlank(pixels.data)) {
+      return { hot: null, thermal: null, spots: [], drawn, blank: true };
+    }
     // Found on the frame as it came, before either drawing changes it.
     spots = hotSpots(pixels.data, canvas.width, canvas.height, radius);
     const original = new Uint8ClampedArray(pixels.data);
