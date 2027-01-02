@@ -689,3 +689,36 @@ def test_a_first_archive_that_hangs_does_not_hold_up_the_rest(monkeypatch):
     assert _time.monotonic() - began < 3
     release.set()
     _time.sleep(0.5)
+
+
+def test_geofon_is_asked_at_its_new_address():
+    """GFZ moved to gfz.de in 2025 and the old name stopped answering, which
+    is where Cyprus's network (CQ) and many others keep their recordings."""
+    for name, url in seismic.STATION_SERVICES + seismic.DATA_CENTRES:
+        assert "gfz-potsdam.de" not in url, name
+    assert dict(seismic.DATA_CENTRES)["GEOFON"].startswith("https://geofon.gfz.de/")
+
+
+def test_a_catalogue_still_naming_the_old_address_gets_the_new_one(monkeypatch):
+    asked = []
+    geofon = dict(seismic.DATA_CENTRES)["GEOFON"]
+
+    def answer(url, params):
+        if "fedcatalog" in url:
+            return FakeResponse(text="DATASELECTSERVICE=http://geofon.gfz-potsdam.de/fdsnws/dataselect/1/\n")
+        return FakeResponse(content=WAVEFORM) if url == geofon else FakeResponse(status=204)
+
+    _by_url(monkeypatch, answer, captured=asked)
+    assert seismic.trace("CQ", "APOL", "HHZ", minutes=10).startswith(b"\x89PNG")
+    assert [u for u, _ in asked if "dataselect" in u] == [geofon]
+
+
+def test_the_archive_that_holds_it_is_named_first_when_nothing_is_found():
+    said = seismic.nothing_said(
+        "CQ", "APOL", "HHZ", 60,
+        ["NCEDC: service.ncedc.org answered 503", "GEOFON: geofon.gfz.de could not be reached: timed out",
+         "NRCan: answered 503"], ["GEOFON"])
+    assert said.startswith("GEOFON holds CQ's recordings and answered: geofon.gfz.de could not be reached")
+    assert "Also tried: NCEDC" in said
+    quiet = seismic.nothing_said("CQ", "APOL", "HHZ", 60, [], ["GEOFON"])
+    assert quiet.startswith("GEOFON holds CQ's recordings and has none of APOL HHZ")

@@ -34,7 +34,7 @@ from typing import Any
 import numpy as np
 import requests
 
-from . import config, miniseed, shake
+from . import config, miniseed, reasons, shake
 
 
 class SeismicLookupError(RuntimeError):
@@ -59,7 +59,9 @@ STATION_SERVICES = [
     ("EarthScope", "https://service.earthscope.org/fdsnws/station/1/query"),
     ("EarthScope (legacy)", "https://service.iris.edu/fdsnws/station/1/query"),
     ("ORFEUS", "https://www.orfeus-eu.org/fdsnws/station/1/query"),
-    ("GEOFON", "https://geofon.gfz-potsdam.de/fdsnws/station/1/query"),
+    # GFZ moved to gfz.de in 2025; the old gfz-potsdam.de name has stopped
+    # answering.
+    ("GEOFON", "https://geofon.gfz.de/fdsnws/station/1/query"),
     ("INGV", "https://webservices.ingv.it/fdsnws/station/1/query"),
     ("RESIF", "https://ws.resif.fr/fdsnws/station/1/query"),
     ("Koeri", "https://eida.koeri.boun.edu.tr/fdsnws/station/1/query"),
@@ -114,7 +116,7 @@ DATA_CENTRES = [
     ("EarthScope", "https://service.earthscope.org/fdsnws/dataselect/1/query"),
     ("EarthScope (legacy)", "https://service.iris.edu/fdsnws/dataselect/1/query"),
     ("ORFEUS", "https://www.orfeus-eu.org/fdsnws/dataselect/1/query"),
-    ("GEOFON", "https://geofon.gfz-potsdam.de/fdsnws/dataselect/1/query"),
+    ("GEOFON", "https://geofon.gfz.de/fdsnws/dataselect/1/query"),
     ("INGV", "https://webservices.ingv.it/fdsnws/dataselect/1/query"),
     ("RESIF", "https://ws.resif.fr/fdsnws/dataselect/1/query"),
     ("Koeri", "https://eida.koeri.boun.edu.tr/fdsnws/dataselect/1/query"),
@@ -240,7 +242,8 @@ def _get(url: str, params: dict, *, timeout: int = 30,
     try:
         resp = _session.get(url, params=params, timeout=timeout)
     except requests.RequestException as exc:
-        raise SeismicLookupError(f"{url.split('/')[2]} could not be reached: {exc}") from exc
+        raise SeismicLookupError(
+            f"{url.split('/')[2]} could not be reached: {reasons.why(exc)}") from exc
     # FDSN says 204 for "your query was fine and matched nothing", which is an
     # answer rather than a failure and must not be raised over. The plotting
     # service says 404 for the same thing, so callers can name that too.
@@ -496,6 +499,14 @@ def centres_for(network: str) -> list[tuple[str, str]]:
     return list(DATA_CENTRES)
 
 
+# Archives that have moved, by the name a catalogue may still give them.
+MOVED_HOSTS = {"geofon.gfz-potsdam.de": "geofon.gfz.de"}
+
+
+def _current_host(host: str) -> str:
+    return MOVED_HOSTS.get(host, host)
+
+
 def read_routes(text: str) -> list[str]:
     """The dataselect addresses out of a fedcatalog answer, in its order."""
     out = []
@@ -536,7 +547,8 @@ def route(network: str, station: str, channel: str,
         # (https, where the catalogue may still say http); one it does not
         # know is asked exactly where the catalogue says.
         known = {u.split("/")[2]: (label, u) for label, u in DATA_CENTRES}
-        found = [known.get(u.split("/")[2], (u.split("/")[2], u)) for u in read_routes(resp.text)]
+        found = [known.get(_current_host(u.split("/")[2]), (u.split("/")[2], u))
+                 for u in read_routes(resp.text)]
         with _lock:
             _routes[network] = (time.time(), found)
         return found
@@ -586,9 +598,10 @@ def trace(network: str, station: str, channel: str, loc: str = "", minutes: int 
         locations.append("*")
 
     centres = centres_for(network)
+    routed: list[tuple[str, str]] = []
     if not shake.ours(network):
-        ahead = ([_served_by[network]] if network in _served_by else []) \
-            + route(network, station, channel, start, end)
+        routed = route(network, station, channel, start, end)
+        ahead = ([_served_by[network]] if network in _served_by else []) + routed
         seen: set[str] = set()
         ordered = []
         for label, url in ahead + centres:
@@ -637,12 +650,31 @@ def trace(network: str, station: str, channel: str, loc: str = "", minutes: int 
         # The rest are not waited for once one has answered.
         pool.shutdown(wait=False, cancel_futures=True)
 
-    detail = f" Tried: {'; '.join(troubles)}." if troubles else ""
-    raise SeismicLookupError(
-        f"No data centre has a recording of {network}.{station} {channel} for "
-        f"the last {minutes} minutes. Either the station is offline or its "
-        f"telemetry is running behind.{detail} A longer window often finds it."
-    )
+    raise SeismicLookupError(nothing_said(network, station, channel, minutes,
+                                          troubles, [label for label, _ in routed]))
+
+
+def nothing_said(network: str, station: str, channel: str, minutes: int,
+                 troubles: list[str], holders: list[str]) -> str:
+    """Why there is no trace, with the archive that matters said first.
+
+    The archive the federated catalogue names for the network is the one
+    whose answer counts; the rest were asked in case it was wrong, and their
+    being busy or down is noise beside it, so only a few of them are named.
+    """
+    first = [t for t in troubles if any(t.startswith(f"{h}:") for h in holders)]
+    rest = [t for t in troubles if t not in first]
+    if holders:
+        named = " and ".join(holders)
+        said = (f"{named} holds {network}'s recordings and "
+                + (f"answered: {first[0].split(': ', 1)[1]}." if first
+                   else f"has none of {station} {channel} for the last {minutes} minutes."))
+    else:
+        said = (f"No data centre has a recording of {network}.{station} {channel} "
+                f"for the last {minutes} minutes.")
+    extra = f" Also tried: {'; '.join(rest[:3])}{' …' if len(rest) > 3 else ''}." if rest else ""
+    return (f"{said} Either the station is offline or its telemetry is running "
+            f"behind.{extra} A longer window often finds it.")
 
 
 def _short(message: str, limit: int = 120) -> str:
