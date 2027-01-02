@@ -34,7 +34,7 @@ from typing import Any
 
 import requests
 
-from . import config
+from . import config, reasons
 
 ATTRIBUTION = "EUMETSAT · MTG Lightning Imager"
 
@@ -321,7 +321,7 @@ def _fetch_capabilities() -> str:
         resp = requests.get(CAPABILITIES, timeout=40,
                             headers={"User-Agent": config.USER_AGENT})
     except requests.RequestException as exc:
-        raise MTGError(f"EUMETSAT View could not be reached: {exc}") from exc
+        raise MTGError(f"EUMETSAT View could not be reached: {reasons.why(exc)}") from exc
     if not resp.ok:
         raise MTGError(f"EUMETSAT View answered {resp.status_code}")
     with _lock:

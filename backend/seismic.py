@@ -27,7 +27,8 @@ import math
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any
 
 import numpy as np
@@ -146,6 +147,14 @@ ROUTE_SECONDS = 12 * 3600
 
 # How many archives are asked at once when the first one asked has nothing.
 TRACE_AT_ONCE = 8
+
+# How long the search of the other archives may take in all. One that has
+# not answered by then is named rather than waited for: a station nobody
+# holds used to take a minute and a half to say so, because a dead archive
+# was waited out at each location code in turn.
+TRACE_DEADLINE = 25
+# How long the likeliest archive is given on its own before the rest are asked.
+TRACE_HEAD_START = 4
 
 # The archive that last served each network, so the next trace from it
 # starts there. A network archives in one place.
@@ -496,7 +505,6 @@ def read_routes(text: str) -> list[str]:
             if not url:
                 continue
             url = url if url.endswith("query") else url.rstrip("/") + "/query"
-            url = url.replace("http://", "https://", 1)
             if url not in out:
                 out.append(url)
     return out
@@ -524,8 +532,11 @@ def route(network: str, station: str, channel: str,
             continue
         if resp.status_code != 200:
             continue
-        known = {u: label for label, u in DATA_CENTRES}
-        found = [(known.get(u, u.split("/")[2]), u) for u in read_routes(resp.text)]
+        # An archive this app already knows is asked at its known address
+        # (https, where the catalogue may still say http); one it does not
+        # know is asked exactly where the catalogue says.
+        known = {u.split("/")[2]: (label, u) for label, u in DATA_CENTRES}
+        found = [known.get(u.split("/")[2], (u.split("/")[2], u)) for u in read_routes(resp.text)]
         with _lock:
             _routes[network] = (time.time(), found)
         return found
@@ -592,28 +603,39 @@ def trace(network: str, station: str, channel: str, loc: str = "", minutes: int 
         _served_by[network] = (label, url)
         return plot(reading, f"{network}.{station}.{channel}", label, minutes)
 
-    first, rest = centres[0], centres[1:]
-    reading, trouble = _one_centre(*first, network, station, channel, locations, start, end)
-    if reading is not None:
-        return done(*first, reading)
-    if trouble:
-        troubles.append(trouble)
-
-    if rest:
-        pool = ThreadPoolExecutor(max_workers=min(TRACE_AT_ONCE, len(rest)))
+    # The likeliest archive first, alone, for a few seconds: usually it has
+    # it and nobody else need be bothered. If it has not answered by then --
+    # or has answered with nothing -- the rest are asked at once while it
+    # carries on, and the whole search ends at TRACE_DEADLINE.
+    began = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=min(TRACE_AT_ONCE, len(centres)))
+    ask = lambda label, url: pool.submit(  # noqa: E731
+        _one_centre, label, url, network, station, channel, locations, start, end)
+    try:
+        futures = {ask(*centres[0]): centres[0]}
+        finished, _ = wait(list(futures), timeout=TRACE_HEAD_START)
+        for future in finished:
+            reading, trouble = future.result()
+            if reading is not None:
+                return done(*futures[future], reading)
+            if trouble:
+                troubles.append(trouble)
+        futures.update({ask(label, url): (label, url) for label, url in centres[1:]})
+        pending = [f for f in futures if f not in finished]
         try:
-            futures = {pool.submit(_one_centre, label, url, network, station, channel,
-                                   locations, start, end): (label, url)
-                       for label, url in rest}
-            for future in as_completed(futures):
+            left = max(0.5, TRACE_DEADLINE - (time.monotonic() - began))
+            for future in as_completed(pending, timeout=left):
                 reading, trouble = future.result()
                 if reading is not None:
                     return done(*futures[future], reading)
                 if trouble:
                     troubles.append(trouble)
-        finally:
-            # The rest are not waited for once one has answered.
-            pool.shutdown(wait=False, cancel_futures=True)
+        except FuturesTimeout:
+            slow = sorted(label for f, (label, _) in futures.items() if not f.done())
+            troubles.append(f"no answer within {TRACE_DEADLINE} s from {', '.join(slow)}")
+    finally:
+        # The rest are not waited for once one has answered.
+        pool.shutdown(wait=False, cancel_futures=True)
 
     detail = f" Tried: {'; '.join(troubles)}." if troubles else ""
     raise SeismicLookupError(

@@ -504,7 +504,8 @@ def test_the_federated_catalogue_is_asked_which_archive_has_it(monkeypatch):
     assert seismic.trace("KO", "DKL", "HHZ", minutes=10).startswith(b"\x89PNG")
     data = [url for url, _ in asked if "dataselect" in url]
     assert data == [KOERI]
-    assert seismic.read_routes(FEDCAT) == [KOERI]
+    # As the catalogue wrote it; matched to the known archive by its host.
+    assert seismic.read_routes(FEDCAT) == [KOERI.replace("https://", "http://")]
 
 
 def test_the_archive_that_served_a_network_is_asked_first_next_time(monkeypatch):
@@ -641,3 +642,50 @@ def test_the_demo_trace_is_the_same_every_time_for_one_station():
     b = seismic.demo_trace("XX", "DM01", "BHZ")
     assert a == b
     assert a != seismic.demo_trace("XX", "DM02", "BHZ")
+
+
+def test_a_station_nobody_holds_says_so_within_the_deadline(monkeypatch):
+    """Not a minute and a half later: an archive that is not answering is
+    named, not waited out."""
+    import threading
+    import time as _time
+    release = threading.Event()
+    hung = dict(seismic.DATA_CENTRES)["GEOFON"]
+
+    def answer(url, params):
+        if "fedcatalog" in url:
+            return FakeResponse(status=404)
+        if url == hung:
+            release.wait(5)
+        return FakeResponse(status=204)
+
+    _by_url(monkeypatch, answer)
+    monkeypatch.setattr(seismic, "TRACE_DEADLINE", 1)
+    began = _time.monotonic()
+    with pytest.raises(seismic.SeismicLookupError, match="no answer within 1 s from GEOFON"):
+        seismic.trace("HL", "EFR3", "HHZ", minutes=10)
+    assert _time.monotonic() - began < 3
+    release.set()
+    _time.sleep(0.5)
+
+
+def test_a_first_archive_that_hangs_does_not_hold_up_the_rest(monkeypatch):
+    import threading
+    import time as _time
+    release = threading.Event()
+
+    def answer(url, params):
+        if "fedcatalog" in url:
+            return FakeResponse(status=404)
+        if url == EARTHSCOPE:
+            release.wait(5)          # the first asked, hung
+            return FakeResponse(status=204)
+        return FakeResponse(content=WAVEFORM) if url == KOERI else FakeResponse(status=204)
+
+    _by_url(monkeypatch, answer)
+    monkeypatch.setattr(seismic, "TRACE_HEAD_START", 0.5)
+    began = _time.monotonic()
+    assert seismic.trace("KO", "DKL", "HHZ", minutes=10).startswith(b"\x89PNG")
+    assert _time.monotonic() - began < 3
+    release.set()
+    _time.sleep(0.5)
