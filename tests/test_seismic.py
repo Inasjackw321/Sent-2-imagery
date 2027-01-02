@@ -27,8 +27,12 @@ BOX = (-122.5, 36.5, -121.0, 38.0)
 def _empty_cache():
     """Every test starts with nothing held, or they contaminate each other."""
     seismic._cache.clear()
+    seismic._served_by.clear()
+    seismic._routes.clear()
     yield
     seismic._cache.clear()
+    seismic._served_by.clear()
+    seismic._routes.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -423,8 +427,9 @@ def test_a_station_held_at_another_data_centre_is_still_plotted(monkeypatch):
 
     _by_url(monkeypatch, answer, captured=asked)
     assert seismic.trace("KO", "DKL", "HHZ", loc="", minutes=10).startswith(b"\x89PNG")
-    assert asked[0][0] == EARTHSCOPE
-    assert ORFEUS in [url for url, _ in asked]
+    data = [url for url, _ in asked if "dataselect" in url]
+    assert data[0] == EARTHSCOPE
+    assert ORFEUS in data
 
 
 def test_a_retired_endpoint_does_not_stop_the_search(monkeypatch):
@@ -467,14 +472,85 @@ def test_a_location_code_mismatch_is_retried_with_any(monkeypatch):
 
     _by_url(monkeypatch, answer, captured=seen)
     assert seismic.trace("BK", "BKS", "HHZ", loc="00", minutes=10).startswith(b"\x89PNG")
-    assert [p["loc"] for _, p in seen][:2] == ["00", "*"]
+    assert [p["loc"] for u, p in seen if u == EARTHSCOPE][:2] == ["00", "*"]
 
 
 def test_a_trace_that_works_first_time_is_not_asked_for_twice(monkeypatch):
     seen = []
     _answer(monkeypatch, FakeResponse(content=WAVEFORM), captured=seen)
     seismic.trace("BK", "BKS", "HHZ", loc="00", minutes=10)
-    assert len(seen) == 1
+    assert len([u for u, _ in seen if "dataselect" in u]) == 1
+
+
+FEDCAT = """#FEDCATALOG
+DATACENTER=KOERI,http://eida.koeri.boun.edu.tr
+DATASELECTSERVICE=http://eida.koeri.boun.edu.tr/fdsnws/dataselect/1/
+STATIONSERVICE=http://eida.koeri.boun.edu.tr/fdsnws/station/1/
+KO DKL -- HHZ 2026-12-01T00:00:00 2026-12-01T00:10:00
+"""
+KOERI = dict(seismic.DATA_CENTRES)["Koeri"]
+
+
+def test_the_federated_catalogue_is_asked_which_archive_has_it(monkeypatch):
+    """Straight to the archive that holds it, rather than round all of them."""
+    asked = []
+
+    def answer(url, params):
+        if "fedcatalog" in url:
+            return FakeResponse(text=FEDCAT)
+        return FakeResponse(content=WAVEFORM) if url == KOERI else FakeResponse(status=204)
+
+    _by_url(monkeypatch, answer, captured=asked)
+    assert seismic.trace("KO", "DKL", "HHZ", minutes=10).startswith(b"\x89PNG")
+    data = [url for url, _ in asked if "dataselect" in url]
+    assert data == [KOERI]
+    assert seismic.read_routes(FEDCAT) == [KOERI]
+
+
+def test_the_archive_that_served_a_network_is_asked_first_next_time(monkeypatch):
+    asked = []
+
+    def answer(url, params):
+        if "fedcatalog" in url:
+            return FakeResponse(status=404)
+        return FakeResponse(content=WAVEFORM) if url == KOERI else FakeResponse(status=204)
+
+    _by_url(monkeypatch, answer, captured=asked)
+    seismic.trace("KO", "DKL", "HHZ", minutes=10)
+    asked.clear()
+    seismic.trace("KO", "ISK", "HHZ", minutes=10)
+    assert [u for u, _ in asked if "dataselect" in u] == [KOERI]
+
+
+def test_one_archive_that_hangs_does_not_hold_up_the_one_that_has_it(monkeypatch):
+    """The others are asked at once: a dead archive used to cost its whole
+    timeout before the next was tried."""
+    import threading
+    import time as _time
+    release = threading.Event()
+
+    def answer(url, params):
+        if "fedcatalog" in url:
+            return FakeResponse(status=404)
+        if url == dict(seismic.DATA_CENTRES)["GEOFON"]:
+            release.wait(5)          # hung
+            return FakeResponse(status=204)
+        return FakeResponse(content=WAVEFORM) if url == KOERI else FakeResponse(status=204)
+
+    _by_url(monkeypatch, answer)
+    began = _time.monotonic()
+    assert seismic.trace("KO", "DKL", "HHZ", minutes=10).startswith(b"\x89PNG")
+    assert _time.monotonic() - began < 3
+    release.set()
+    # Let the hung one finish while the fake network is still in place.
+    _time.sleep(0.5)
+
+
+def test_every_station_index_has_an_archive_to_ask():
+    """A station that can be put on the map can be plotted."""
+    hosts = {u.split("/")[2] for _, u in seismic.DATA_CENTRES}
+    for name, url in seismic.STATION_SERVICES:
+        assert url.split("/")[2] in hosts, name
 
 
 def test_undecodable_bytes_do_not_pass_for_a_recording(monkeypatch):

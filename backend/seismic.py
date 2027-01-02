@@ -27,6 +27,7 @@ import math
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import numpy as np
@@ -64,6 +65,23 @@ STATION_SERVICES = [
     ("NOA", "https://eida.gein.noa.gr/fdsnws/station/1/query"),
     ("BGR", "https://eida.bgr.de/fdsnws/station/1/query"),
     ("ETH", "https://eida.ethz.ch/fdsnws/station/1/query"),
+    # The rest of EIDA, Europe's federation: Bavaria, Romania, Norway,
+    # Catalonia, the Netherlands and Britain each index their own.
+    ("LMU", "https://erde.geophysik.uni-muenchen.de/fdsnws/station/1/query"),
+    ("NIEP", "https://eida-sc3.infp.ro/fdsnws/station/1/query"),
+    ("UiB-NORSAR", "https://eida.geo.uib.no/fdsnws/station/1/query"),
+    ("ICGC", "https://ws.icgc.cat/fdsnws/station/1/query"),
+    ("KNMI", "https://rdsa.knmi.nl/fdsnws/station/1/query"),
+    ("BGS", "https://eida.bgs.ac.uk/fdsnws/station/1/query"),
+    # And the regional networks elsewhere that keep their own index, whose
+    # stations the federation mostly does not list: northern and southern
+    # California, New Zealand, Australia, Canada and Brazil.
+    ("NCEDC", "https://service.ncedc.org/fdsnws/station/1/query"),
+    ("SCEDC", "https://service.scedc.caltech.edu/fdsnws/station/1/query"),
+    ("GeoNet", "https://service.geonet.org.nz/fdsnws/station/1/query"),
+    ("AusPass", "https://auspass.edu.au/fdsnws/station/1/query"),
+    ("NRCan", "https://www.earthquakescanada.nrcan.gc.ca/fdsnws/station/1/query"),
+    ("USP", "https://seisrequest.iag.usp.br/fdsnws/station/1/query"),
 ]
 
 # The legacy host duplicates the first entry exactly, so it is only worth
@@ -87,6 +105,10 @@ STATIONS_TIMEOUT = 25
 # So: fdsnws/dataselect, which is a published standard that every one of these
 # implements, asked of each in turn until one has the recording. The reply is
 # raw miniSEED and is decoded and drawn here.
+#
+# Every archive whose stations the map can show is on this list. It used to
+# hold six while the station list above asked sixteen, so a Turkish, Greek,
+# German or Swiss station could be put on the map and never plotted.
 DATA_CENTRES = [
     ("EarthScope", "https://service.earthscope.org/fdsnws/dataselect/1/query"),
     ("EarthScope (legacy)", "https://service.iris.edu/fdsnws/dataselect/1/query"),
@@ -94,7 +116,41 @@ DATA_CENTRES = [
     ("GEOFON", "https://geofon.gfz-potsdam.de/fdsnws/dataselect/1/query"),
     ("INGV", "https://webservices.ingv.it/fdsnws/dataselect/1/query"),
     ("RESIF", "https://ws.resif.fr/fdsnws/dataselect/1/query"),
+    ("Koeri", "https://eida.koeri.boun.edu.tr/fdsnws/dataselect/1/query"),
+    ("NOA", "https://eida.gein.noa.gr/fdsnws/dataselect/1/query"),
+    ("BGR", "https://eida.bgr.de/fdsnws/dataselect/1/query"),
+    ("ETH", "https://eida.ethz.ch/fdsnws/dataselect/1/query"),
+    ("LMU", "https://erde.geophysik.uni-muenchen.de/fdsnws/dataselect/1/query"),
+    ("NIEP", "https://eida-sc3.infp.ro/fdsnws/dataselect/1/query"),
+    ("UiB-NORSAR", "https://eida.geo.uib.no/fdsnws/dataselect/1/query"),
+    ("ICGC", "https://ws.icgc.cat/fdsnws/dataselect/1/query"),
+    ("KNMI", "https://rdsa.knmi.nl/fdsnws/dataselect/1/query"),
+    ("BGS", "https://eida.bgs.ac.uk/fdsnws/dataselect/1/query"),
+    ("NCEDC", "https://service.ncedc.org/fdsnws/dataselect/1/query"),
+    ("SCEDC", "https://service.scedc.caltech.edu/fdsnws/dataselect/1/query"),
+    ("GeoNet", "https://service.geonet.org.nz/fdsnws/dataselect/1/query"),
+    ("AusPass", "https://auspass.edu.au/fdsnws/dataselect/1/query"),
+    ("NRCan", "https://www.earthquakescanada.nrcan.gc.ca/fdsnws/dataselect/1/query"),
+    ("USP", "https://seisrequest.iag.usp.br/fdsnws/dataselect/1/query"),
 ]
+
+# Which archive holds a given station's recordings is a question with an
+# answer: EarthScope's federated catalogue is asked it, and says. Without
+# this, finding a station's data meant asking every archive until one had it.
+FEDCATALOG = [
+    "https://service.earthscope.org/irisws/fedcatalog/1/query",
+    "https://service.iris.edu/irisws/fedcatalog/1/query",
+]
+ROUTE_TIMEOUT = 12
+ROUTE_SECONDS = 12 * 3600
+
+# How many archives are asked at once when the first one asked has nothing.
+TRACE_AT_ONCE = 8
+
+# The archive that last served each network, so the next trace from it
+# starts there. A network archives in one place.
+_served_by: dict[str, tuple[str, str]] = {}
+_routes: dict[str, tuple[float, list[tuple[str, str]]]] = {}
 
 ATTRIBUTION = {
     "events": "USGS Earthquake Hazards Program",
@@ -142,7 +198,7 @@ STATIONS_SECONDS = 30 * 60
 
 # The data centre plots the trace itself, which takes a while for a long
 # window over a slow link.
-TRACE_TIMEOUT = 60
+TRACE_TIMEOUT = 45
 
 # How far behind "now" to end the window. Even a well-connected station takes a
 # few minutes to get its samples into the archive, and asking right up to the
@@ -431,12 +487,81 @@ def centres_for(network: str) -> list[tuple[str, str]]:
     return list(DATA_CENTRES)
 
 
+def read_routes(text: str) -> list[str]:
+    """The dataselect addresses out of a fedcatalog answer, in its order."""
+    out = []
+    for line in (text or "").splitlines():
+        if line.startswith("DATASELECTSERVICE="):
+            url = line.split("=", 1)[1].strip()
+            if not url:
+                continue
+            url = url if url.endswith("query") else url.rstrip("/") + "/query"
+            url = url.replace("http://", "https://", 1)
+            if url not in out:
+                out.append(url)
+    return out
+
+
+def route(network: str, station: str, channel: str,
+          start: dt.datetime, end: dt.datetime) -> list[tuple[str, str]]:
+    """Which archives the federated catalogue says hold this recording.
+
+    Held per network for hours. Never raises: no answer is no advice, and
+    the list of archives is asked instead.
+    """
+    with _lock:
+        held = _routes.get(network)
+    if held and time.time() - held[0] < ROUTE_SECONDS:
+        return held[1]
+    params = {"net": network, "sta": station, "cha": channel, "loc": "*",
+              "starttime": start.strftime("%Y-%m-%dT%H:%M:%S"),
+              "endtime": end.strftime("%Y-%m-%dT%H:%M:%S"),
+              "format": "request", "includeoverlaps": "true", "nodata": "404"}
+    for url in FEDCATALOG:
+        try:
+            resp = _get(url, params, timeout=ROUTE_TIMEOUT, empty=(204, 404))
+        except SeismicLookupError:
+            continue
+        if resp.status_code != 200:
+            continue
+        known = {u: label for label, u in DATA_CENTRES}
+        found = [(known.get(u, u.split("/")[2]), u) for u in read_routes(resp.text)]
+        with _lock:
+            _routes[network] = (time.time(), found)
+        return found
+    return []
+
+
+def _one_centre(label: str, url: str, network: str, station: str, channel: str,
+                locations: list[str], start: dt.datetime, end: dt.datetime):
+    """One archive's recording of the window, as (reading, None) or (None, why)."""
+    for location in locations:
+        try:
+            resp = _get(url, {
+                "net": network, "sta": station, "cha": channel, "loc": location,
+                "starttime": start.strftime("%Y-%m-%dT%H:%M:%S"),
+                "endtime": end.strftime("%Y-%m-%dT%H:%M:%S"),
+                "nodata": "204",
+            }, timeout=TRACE_TIMEOUT, empty=(204, 404))
+        except SeismicLookupError as exc:
+            return None, f"{label}: {_short(str(exc))}"
+        if resp.status_code in (204, 404) or not resp.content:
+            continue
+        try:
+            return miniseed.samples(resp.content), None
+        except miniseed.MiniSeedError as exc:
+            return None, f"{label}: {exc}"
+    return None, None
+
+
 def trace(network: str, station: str, channel: str, loc: str = "", minutes: int = 60) -> bytes:
     """A plotted seismogram: the last `minutes` of ground motion, as a PNG.
 
-    The data centres are tried in turn, because which one holds a given
-    station's recordings depends on the network that runs it and there is no
-    way to know from the metadata alone. The first one with data wins.
+    The archive that holds it is asked first: the one that last served this
+    network, or the one the federated catalogue names. If that has nothing,
+    every other archive is asked at once rather than in turn -- in turn, one
+    archive that had stopped answering cost a minute before the next was
+    even tried. The first with data wins.
     """
     end = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=TRACE_LAG_MINUTES)
     start = end - dt.timedelta(minutes=minutes)
@@ -449,27 +574,46 @@ def trace(network: str, station: str, channel: str, loc: str = "", minutes: int 
     if locations[0] != "*":
         locations.append("*")
 
+    centres = centres_for(network)
+    if not shake.ours(network):
+        ahead = ([_served_by[network]] if network in _served_by else []) \
+            + route(network, station, channel, start, end)
+        seen: set[str] = set()
+        ordered = []
+        for label, url in ahead + centres:
+            if url not in seen:
+                seen.add(url)
+                ordered.append((label, url))
+        centres = ordered
+
     troubles: list[str] = []
-    for label, url in centres_for(network):
-        for location in locations:
-            try:
-                resp = _get(url, {
-                    "net": network, "sta": station, "cha": channel, "loc": location,
-                    "starttime": start.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "endtime": end.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "nodata": "204",
-                }, timeout=TRACE_TIMEOUT, empty=(204, 404))
-            except SeismicLookupError as exc:
-                troubles.append(f"{label}: {_short(str(exc))}")
-                break
-            if resp.status_code in (204, 404) or not resp.content:
-                continue
-            try:
-                reading = miniseed.samples(resp.content)
-            except miniseed.MiniSeedError as exc:
-                troubles.append(f"{label}: {exc}")
-                continue
-            return plot(reading, f"{network}.{station}.{channel}", label, minutes)
+
+    def done(label, url, reading):
+        _served_by[network] = (label, url)
+        return plot(reading, f"{network}.{station}.{channel}", label, minutes)
+
+    first, rest = centres[0], centres[1:]
+    reading, trouble = _one_centre(*first, network, station, channel, locations, start, end)
+    if reading is not None:
+        return done(*first, reading)
+    if trouble:
+        troubles.append(trouble)
+
+    if rest:
+        pool = ThreadPoolExecutor(max_workers=min(TRACE_AT_ONCE, len(rest)))
+        try:
+            futures = {pool.submit(_one_centre, label, url, network, station, channel,
+                                   locations, start, end): (label, url)
+                       for label, url in rest}
+            for future in as_completed(futures):
+                reading, trouble = future.result()
+                if reading is not None:
+                    return done(*futures[future], reading)
+                if trouble:
+                    troubles.append(trouble)
+        finally:
+            # The rest are not waited for once one has answered.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     detail = f" Tried: {'; '.join(troubles)}." if troubles else ""
     raise SeismicLookupError(

@@ -102,8 +102,10 @@ export function initSeismic(leafletMap) {
   quakeLayer = L.layerGroup();
   stationLayer = L.layerGroup();
   shakeLayer = L.layerGroup();
+  nearLayer = L.layerGroup();
   buildDock();
   map.on('moveend', debounce(() => refresh(), 700));
+  map.on('moveend', debounce(() => loadNear(), 800));
 }
 
 // ── The panel ──────────────────────────────────────────────────
@@ -182,7 +184,16 @@ function buildDock() {
           + 'registers on one, so a busy trace is not on its own evidence of '
           + 'anything, and these should not be read beside a vault '
           + 'instrument as though the two measured the same thing.'),
-        el('div', { class: 'seis-list', id: 'seisShakeList' })),
+        el('div', { class: 'seis-list', id: 'seisShakeList' }),
+        // Beyond the named ones: every public Shake in view, of which there
+        // are thousands.
+        el('label', { class: 'seis-check seis-near' },
+          el('input', {
+            type: 'checkbox', id: 'seisShakesNear', checked: showNear,
+            onchange: (e) => setNear(e.target.checked),
+          }),
+          'Every Shake in view'),
+        el('div', { class: 'seis-hint', id: 'seisNearCount' }, '')),
 
       el('div', { class: 'seis-count', id: 'seisCount' }, 'Nothing loaded yet'),
       el('div', { class: 'seis-note', id: 'seisNote' },
@@ -206,8 +217,12 @@ function setLayer(which, on) {
     } else {
       shakeLayer.remove();
       shakeLayer.clearLayers();
+      nearLayer.remove();
+      nearLayer.clearLayers();
+      nearCovered = null;
       closeAll(isShakeWindow);
     }
+    if (on) loadNear({ force: true });
     return;
   }
   if (which === 'quakes') {
@@ -485,6 +500,81 @@ function drawShakes(data) {
     }
     list.append(el('div', { class: 'seis-note' },
       data.attribution ?? 'Raspberry Shake community network (AM)'));
+  }
+}
+
+// ── Every Shake in view ────────────────────────────────────────
+
+let nearLayer = null;
+let showNear = true;
+let nearCovered = null;
+let nearAsking = null;
+
+function setNear(on) {
+  showNear = on;
+  if (!on) {
+    nearLayer.remove();
+    nearLayer.clearLayers();
+    nearCovered = null;
+    $('#seisNearCount').textContent = '';
+    return;
+  }
+  loadNear({ force: true });
+}
+
+/** The view, padded a little and kept inside the world's edges. */
+function nearBounds() {
+  const b = map.getBounds().pad(0.15);
+  return {
+    box: b,
+    west: Math.max(-180, b.getWest()), south: Math.max(-90, b.getSouth()),
+    east: Math.min(180, b.getEast()), north: Math.min(90, b.getNorth()),
+  };
+}
+
+async function loadNear({ force = false } = {}) {
+  if (!showShakes || !showNear) return;
+  const view = map.getBounds();
+  if (!force && nearCovered?.contains(view)) return;
+  const { box, ...bounds } = nearBounds();
+  const ask = api.shakesNear(bounds);
+  nearAsking = ask;
+  const count = $('#seisNearCount');
+  if (count) count.textContent = 'Asking Raspberry Shake…';
+  let data;
+  try {
+    data = await ask;
+  } catch (err) {
+    if (nearAsking === ask && count) count.textContent = `Could not be reached: ${err.message}`;
+    return;
+  }
+  if (nearAsking !== ask || !showShakes || !showNear) return;
+  nearCovered = data.trouble ? null : box;
+  drawNear(data);
+}
+
+function drawNear(data) {
+  nearLayer.clearLayers();
+  for (const s of data.stations ?? []) {
+    L.circleMarker([s.lat, s.lon], {
+      renderer: shakeCanvas, radius: 3.5, weight: 1.2,
+      color: SHAKE_COLOUR, fillColor: '#1a0a11', fillOpacity: 0.6, opacity: 0.7,
+      interactive: false,
+    }).addTo(nearLayer);
+    hitTarget([s.lat, s.lon], shakeCanvas, 8)
+      .bindTooltip(`Raspberry Shake · ${s.network}.${s.station}`,
+                   { direction: 'top', offset: [0, -8] })
+      .on('click', () => plotStation({ ...s, shake: true, place: `Shake ${s.station}` }))
+      .addTo(nearLayer);
+  }
+  nearLayer.addTo(map);
+  const count = $('#seisNearCount');
+  if (count) {
+    count.textContent = data.trouble
+      ? data.trouble
+      : `${data.count ?? 0} more Shake${data.count === 1 ? '' : 's'} recording in view`
+        + (data.capped ? ` — the nearest ${data.stations.length} drawn` : '')
+        + '. Smaller rings; click one to plot it.';
   }
 }
 

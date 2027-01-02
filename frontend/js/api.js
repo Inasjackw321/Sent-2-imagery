@@ -75,6 +75,9 @@ export const api = {
   // No rectangle: the Raspberry Shakes are four named instruments rather than
   // an index, so there is nothing to query by area.
   shakes: () => request('/api/shake', { method: 'GET' }),
+  // Every public Shake recording now in a rectangle, beyond the named ones.
+  shakesNear: ({ west, south, east, north }) => request(
+    `/api/shake/near?${new URLSearchParams({ west, south, east, north })}`, { method: 'GET' }),
   // A URL rather than a request: it goes straight into an <img src>.
   // A URL, for the same reason as the trace below. state and since are only
   // read by the demo build, so a synthetic probe's graph matches its dot.

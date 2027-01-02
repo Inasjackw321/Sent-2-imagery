@@ -263,3 +263,110 @@ def _nobody(*_args: Any, **_kwargs: Any) -> Any:
 def ours(network: str) -> bool:
     """Whether a station belongs to this network rather than the others."""
     return str(network or "").upper() == NETWORK
+
+
+# ── Every Shake in view ────────────────────────────────────────
+#
+# The named ones above are the ones asked for. The network has thousands
+# more, all over the world -- in cities the federated networks have no
+# station near -- and Raspberry Shake's station index answers for a
+# rectangle like any other FDSN service. So the panel can show every public
+# Shake in view as well, drawn apart from the named ones so a glance tells a
+# chosen instrument from whichever happens to be there.
+
+NEAR_SECONDS = 30 * 60
+NEAR_TIMEOUT = 25
+# A world view holds a few thousand; past this it is a carpet, not a map.
+MOST_NEAR = 4000
+_near: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def read_channels(text: str) -> dict[str, dict[str, Any]]:
+    """Station code to position and the best vertical channel, from a
+    channel-level FDSN reply. EHZ (a geophone) is preferred, then SHZ, then
+    the accelerometer's ENZ."""
+    order = ("EHZ", "SHZ", "HHZ", "ENZ")
+    out: dict[str, dict[str, Any]] = {}
+    for line in (text or "").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 7:
+            continue
+        code, loc, cha = parts[1], parts[2], parts[3]
+        if cha not in order:
+            continue
+        try:
+            lat, lon = float(parts[4]), float(parts[5])
+        except ValueError:
+            continue
+        if lat == 0.0 and lon == 0.0:
+            continue
+        held = out.get(code)
+        if held is None or order.index(cha) < order.index(held["channel"]):
+            out[code] = {"lat": lat, "lon": lon, "loc": loc or LOCATION, "channel": cha,
+                         "elevation_m": _number(parts[6])}
+    return out
+
+
+def near(bbox: tuple[float, float, float, float], get: Any = None) -> dict[str, Any]:
+    """Every public Shake recording now in a rectangle. Never raises."""
+    west, south, east, north = bbox
+    key = f"{west:.1f},{south:.1f},{east:.1f},{north:.1f}"
+    with _lock:
+        held = _near.get(key)
+    if held and time.time() - held[0] < NEAR_SECONDS:
+        return held[1]
+    named = {s["code"] for s in SHAKES}
+    send = get or requests.get
+    now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    try:
+        resp = send(STATION_URL, params={
+            "net": NETWORK, "level": "channel", "format": "text",
+            "channel": "EHZ,SHZ,HHZ,ENZ",
+            "minlatitude": max(south, -90), "maxlatitude": min(north, 90),
+            "minlongitude": west, "maxlongitude": east,
+            # Still recording: an instrument unplugged last year has nothing to show.
+            "endafter": now, "nodata": "404",
+        }, timeout=NEAR_TIMEOUT, headers={"User-Agent": config.USER_AGENT})
+    except requests.RequestException as exc:
+        return {"stations": [], "count": 0, "source": ATTRIBUTION,
+                "trouble": f"Raspberry Shake's station index could not be reached: {why(exc)}"}
+    if getattr(resp, "status_code", 0) == 404:
+        found: dict[str, dict[str, Any]] = {}
+    elif not getattr(resp, "ok", False):
+        return {"stations": [], "count": 0, "source": ATTRIBUTION,
+                "trouble": f"Raspberry Shake's station index answered "
+                           f"{getattr(resp, 'status_code', '?')}"}
+    else:
+        found = read_channels(getattr(resp, "text", "") or "")
+    cx, cy = (west + east) / 2, (south + north) / 2
+    out = [{"network": NETWORK, "station": code, **where, "placed": "station",
+            "view": VIEW_URL.format(net=NETWORK, code=code, loc=where["loc"],
+                                    channel=where["channel"])}
+           for code, where in found.items() if code not in named]
+    # Nearest the middle first, so a cap keeps what is in front of you.
+    out.sort(key=lambda s: (s["lon"] - cx) ** 2 + (s["lat"] - cy) ** 2)
+    answer = {"stations": out[:MOST_NEAR], "count": len(out),
+              "capped": len(out) > MOST_NEAR, "source": ATTRIBUTION, "trouble": ""}
+    with _lock:
+        _near[key] = (time.time(), answer)
+    return answer
+
+
+def demo_near(bbox: tuple[float, float, float, float]) -> dict[str, Any]:
+    """A scatter of stand-in Shakes in the box, the same ones every time."""
+    import random
+    west, south, east, north = bbox
+    rng = random.Random(f"{west:.0f},{south:.0f}")
+    out = []
+    for n in range(40):
+        code = f"R{rng.randrange(16 ** 4):04X}"
+        out.append({"network": NETWORK, "station": code, "loc": LOCATION, "channel": CHANNEL,
+                    "lat": south + (north - south) * rng.random(),
+                    "lon": west + (east - west) * rng.random(),
+                    "elevation_m": None, "placed": "station",
+                    "view": VIEW_URL.format(net=NETWORK, code=code, loc=LOCATION,
+                                            channel=CHANNEL)})
+    return {"stations": out, "count": len(out), "capped": False,
+            "source": ATTRIBUTION, "trouble": "", "demo": True}

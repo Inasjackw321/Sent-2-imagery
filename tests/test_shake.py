@@ -476,3 +476,64 @@ def test_the_demo_panel_reaches_no_network(monkeypatch):
 
     monkeypatch.setattr(requests, "get", forbidden)
     assert shake.demo_stations()["stations"]
+
+
+# ── Every Shake in view ────────────────────────────────────────
+
+NEAR_TEXT = """#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+AM|R1234|00|EHZ|44.10|28.60|20|0|0|-90|RS1D|1|1|M/S|100|2022-01-01T00:00:00|
+AM|R5678|00|ENZ|44.20|28.50|30|0|0|-90|RS4D|1|1|M/S**2|100|2022-01-01T00:00:00|
+AM|R5678|00|EHZ|44.20|28.50|30|0|0|-90|RS4D|1|1|M/S|100|2022-01-01T00:00:00|
+AM|R6D81|00|EHZ|44.02|28.64|5|0|0|-90|RS1D|1|1|M/S|100|2022-01-01T00:00:00|
+AM|R0000|00|EHZ|0|0|0|0|0|-90|RS1D|1|1|M/S|100|2022-01-01T00:00:00|
+"""
+
+
+class NearResp:
+    def __init__(self, code=200, text=NEAR_TEXT):
+        self.status_code, self.text = code, text
+        self.ok = code < 400
+
+
+@pytest.fixture
+def no_near_cache():
+    shake._near.clear()
+    yield
+    shake._near.clear()
+
+
+def test_every_shake_in_view_one_per_station_geophone_first(no_near_cache):
+    asked = []
+
+    def get(url, params=None, **kw):
+        asked.append(params)
+        return NearResp()
+
+    got = shake.near((28.0, 43.5, 29.5, 44.5), get=get)
+    codes = [s["station"] for s in got["stations"]]
+    # The named one is drawn with the named ones, and null island is nowhere.
+    assert sorted(codes) == ["R1234", "R5678"]
+    assert next(s for s in got["stations"] if s["station"] == "R5678")["channel"] == "EHZ"
+    assert asked[0]["net"] == "AM" and "endafter" in asked[0]
+    # Held: asked once.
+    shake.near((28.0, 43.5, 29.5, 44.5), get=lambda *a, **k: pytest.fail("asked twice"))
+
+
+def test_nothing_in_view_and_a_service_down_are_both_answers(no_near_cache):
+    assert shake.near((0, 0, 1, 1), get=lambda *a, **k: NearResp(404, ""))["stations"] == []
+
+    def down(*a, **k):
+        raise shake.requests.ConnectionError("nope")
+
+    got = shake.near((5, 5, 6, 6), get=down)
+    assert got["stations"] == [] and "could not be reached" in got["trouble"]
+
+
+def test_the_route_and_the_demo(monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend import app as app_module, config
+    monkeypatch.setattr(config, "DEMO_MODE", True)
+    got = TestClient(app_module.app).get(
+        "/api/shake/near", params={"west": 28, "south": 43, "east": 30, "north": 45}).json()
+    assert got["stations"] and all(s["network"] == "AM" for s in got["stations"])
+    assert all(43 <= s["lat"] <= 45 and 28 <= s["lon"] <= 30 for s in got["stations"])

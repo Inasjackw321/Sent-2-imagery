@@ -968,6 +968,21 @@ def raspberry_shakes(refresh: bool = Query(False)) -> dict:
     return shake.stations(refresh=refresh)
 
 
+@app.get("/api/shake/near")
+def raspberry_shakes_near(
+    west: float = Query(..., ge=-180, le=180),
+    south: float = Query(..., ge=-90, le=90),
+    east: float = Query(..., ge=-180, le=180),
+    north: float = Query(..., ge=-90, le=90),
+) -> dict:
+    """Every public Raspberry Shake recording now in a rectangle, beyond the
+    named ones. Never an error: no answer is an empty map that says why."""
+    box = (west, south, east, north)
+    if config.DEMO_MODE:
+        return shake.demo_near(box)
+    return shake.near(box)
+
+
 @app.get("/api/seismographs/trace.png")
 def seismograph_trace(
     network: str = Query(..., min_length=1, max_length=8),
